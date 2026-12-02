@@ -28,7 +28,7 @@ configure_file(src/version.h.in generated/desktop_todo_version.h @ONLY)
 configure_file(src/app.manifest generated/desktop_todo.manifest @ONLY)
 
 add_executable(DesktopTodo WIN32
-    src/app.cpp src/app.rc
+    src/app.cpp src/app.rc src/accessibility_guids.cpp
     src/glass_canvas.cpp src/glass_controls.cpp src/task_list_view.cpp src/widget_surface.cpp)
 target_include_directories(DesktopTodo PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_compile_features(DesktopTodo PRIVATE cxx_std_17)
