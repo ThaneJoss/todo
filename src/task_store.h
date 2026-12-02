@@ -95,6 +95,15 @@ public:
         return write(query.get());
     }
 
+    bool restore(const Task& task) {
+        Statement query(nullptr, &sqlite3_finalize);
+        if (!prepare("INSERT INTO tasks(id,title,done) VALUES (?,?,?)", query)) return false;
+        if (sqlite3_bind_int64(query.get(), 1, task.id) != SQLITE_OK ||
+            sqlite3_bind_text16(query.get(), 2, task.title.c_str(), -1, SQLITE_STATIC) != SQLITE_OK ||
+            sqlite3_bind_int(query.get(), 3, task.done) != SQLITE_OK) return databaseError();
+        return write(query.get());
+    }
+
     bool remove(long long id) {
         Statement query(nullptr, &sqlite3_finalize);
         if (!prepare("DELETE FROM tasks WHERE id=?", query)) return false;

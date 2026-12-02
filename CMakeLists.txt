@@ -27,11 +27,13 @@ target_include_directories(sqlite3 PUBLIC "${sqlite_amalgamation_SOURCE_DIR}")
 configure_file(src/version.h.in generated/desktop_todo_version.h @ONLY)
 configure_file(src/app.manifest generated/desktop_todo.manifest @ONLY)
 
-add_executable(DesktopTodo WIN32 src/app.cpp src/app.rc)
+add_executable(DesktopTodo WIN32
+    src/app.cpp src/app.rc
+    src/glass_canvas.cpp src/glass_controls.cpp src/task_list_view.cpp src/widget_surface.cpp)
 target_include_directories(DesktopTodo PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_compile_features(DesktopTodo PRIVATE cxx_std_17)
 target_compile_definitions(DesktopTodo PRIVATE UNICODE _UNICODE)
-target_link_libraries(DesktopTodo PRIVATE sqlite3 comctl32 user32 gdi32 shell32 ole32 uuid)
+target_link_libraries(DesktopTodo PRIVATE sqlite3 comctl32 user32 gdi32 gdiplus dwmapi advapi32 imm32 shell32 ole32 oleacc uuid)
 set_property(SOURCE src/app.rc APPEND PROPERTY OBJECT_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/app.ico"
     "${CMAKE_CURRENT_BINARY_DIR}/generated/desktop_todo_version.h"

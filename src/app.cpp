@@ -3,27 +3,35 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <commctrl.h>
+#include <dwmapi.h>
+#include <imm.h>
+#include <objidl.h>
+#include <gdiplus.h>
+#include <optional>
 #include <algorithm>
 #include <cwctype>
 #include <string>
 #include <vector>
 
 #include "desktop_mode.h"
+#include "input_accessibility.h"
 #include "task_store.h"
+#include "window_material.h"
+#include "glass_controls.h"
+#include "task_list_view.h"
+#include "widget_surface.h"
 
 namespace {
 constexpr wchar_t kName[] = L"桌面待办";
 constexpr wchar_t kClass[] = L"DesktopTodoNativeWindow";
-enum ControlId { Input = 101, Add, List, Remove, Mode, Status, Close };
+enum ControlId { Input = 101, Add, List, Remove, Mode, Status, Close, Undo };
 constexpr UINT StartDesktop = WM_APP + 1;
-constexpr COLORREF Paper = RGB(248, 250, 247);
-constexpr COLORREF Ink = RGB(30, 55, 45);
-constexpr COLORREF Muted = RGB(62, 90, 77);
-constexpr COLORREF Accent = RGB(39, 100, 73);
+constexpr UINT_PTR ProgressTimer = 1, DateTimer = 2;
 
 int effectiveDpi(HWND window) {
-    using GetDpi = UINT (WINAPI*)(HWND);
-    static auto getDpi = reinterpret_cast<GetDpi>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
+    using GetDpi = UINT(WINAPI*)(HWND);
+    static auto getDpi =
+        reinterpret_cast<GetDpi>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
     if (getDpi) {
         const UINT value = getDpi(window);
         if (value) return static_cast<int>(value);
@@ -36,103 +44,249 @@ int effectiveDpi(HWND window) {
 }
 
 struct Widget {
-    HWND hwnd{}, originalOwner{}, input{}, add{}, list{}, remove{}, mode{}, status{}, close{};
-    HFONT font{}, heading{};
-    HBRUSH paper{};
-    int dpi = 96;
-    int currentMode = 0;
-    bool populating = false;
+    InputAccessibleName inputName;
+    HWND hwnd{}, originalOwner{}, input{}, add{}, list{}, remove{}, undo{}, mode{}, status{}, close{};
+    HFONT font{};
+    HBRUSH field{};
+    int dpi = 96, currentMode = 0, clipWidth = -1, clipHeight = -1;
+    bool populating = false, motion = false, updatingTheme = false, clipped = false, ready = false;
+    float progressFrom = 0, progressTo = 0;
+    ULONGLONG progressStart = 0;
     std::filesystem::path dataDirectory;
     TaskStore store;
     std::vector<Task> tasks;
+    std::optional<Task> deleted;
+    glass::TaskListView rows;
+    WidgetSurface surface;
 
-    int px(int value) const { return MulDiv(value, dpi, 96); }
+    int px(int dip) const { return MulDiv(dip, dpi, 96); }
 
     void showError(const std::wstring& message) {
         MessageBoxW(hwnd, message.c_str(), kName, MB_ICONWARNING | MB_OK);
     }
 
-    HWND child(const wchar_t* cls, const wchar_t* label, DWORD style, int id, DWORD ex = 0) {
-        return CreateWindowExW(ex, cls, label, WS_CHILD | WS_VISIBLE | style,
-            0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
-            GetModuleHandleW(nullptr), nullptr);
+    HWND child(const wchar_t* cls, const wchar_t* title, DWORD style, int id) {
+        return CreateWindowExW(0, cls, title, WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0, hwnd,
+                               reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr),
+                               nullptr);
     }
 
-    void setFonts() {
-        HFONT oldFont = font, oldHeading = heading;
-        const auto make = [&](int size, int weight) {
-            return CreateFontW(-px(size), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
-                L"Microsoft YaHei UI");
-        };
-        font = make(15, FW_NORMAL);
-        heading = make(22, FW_SEMIBOLD);
-        for (HWND c : {input, add, list, remove, mode, status, close})
+    HWND button(int id, const wchar_t* name, glass::ButtonKind kind) {
+        HWND control = child(L"BUTTON", name, WS_TABSTOP | BS_OWNERDRAW, id);
+        if (control && glass::attachButton(control, kind)) return control;
+        return nullptr;
+    }
+
+    void refreshDate() {
+        SYSTEMTIME now{};
+        GetLocalTime(&now);
+        wchar_t date[80]{};
+        GetDateFormatEx(L"zh-CN", 0, &now, L"M'月'd'日'  dddd", date, 80, nullptr);
+        surface.date = date;
+        const UINT untilMidnight =
+            ((23 - now.wHour) * 3600 + (59 - now.wMinute) * 60 + 60 - now.wSecond) * 1000;
+        SetTimer(hwnd, DateTimer, untilMidnight + 100, nullptr);
+        invalidate();
+    }
+
+    void invalidate() {
+        surface.invalidate();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        if (status) InvalidateRect(status, nullptr, FALSE);
+    }
+
+    void setStatus(const std::wstring& text) {
+        surface.status = text;
+        if (status) SetWindowTextW(status, text.c_str());
+        invalidate();
+    }
+
+    void updateFont() {
+        HFONT old = font;
+        font =
+            CreateFontW(-px(15), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+        for (HWND c : {input, add, list, remove, undo, mode, status, close})
             SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-        if (oldFont) DeleteObject(oldFont);
-        if (oldHeading) DeleteObject(oldHeading);
+        rows.configure(surface.colors, dpi, font, motion);
+        if (old) DeleteObject(old);
+    }
+
+    void preferences() {
+        if (updatingTheme) return;
+        updatingTheme = true;
+        HIGHCONTRASTW contrast{sizeof(contrast)};
+        SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0);
+        const bool high = (contrast.dwFlags & HCF_HIGHCONTRASTON) != 0;
+        BOOL animate = FALSE;
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0);
+        motion = animate && !high;
+        if (clipped) {
+            SetWindowRgn(hwnd, nullptr, FALSE);
+            clipped = false;
+        }
+        bool backdrop = window_material::apply(hwnd, high, input);
+        surface.colors = glass::theme(window_material::prefersDark(), high, backdrop);
+        if (field) DeleteObject(field);
+        field = CreateSolidBrush(surface.colors.field);
+        if (!motion) finishProgress();
+        clipWidth = -1;
+        if (ready) {
+            rows.configure(surface.colors, dpi, font, motion);
+            layout();
+            RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+        }
+        updatingTheme = false;
     }
 
     bool create() {
         dpi = effectiveDpi(hwnd);
         originalOwner = GetWindow(hwnd, GW_OWNER);
-        paper = CreateSolidBrush(Paper);
-        input = child(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, Input, WS_EX_CLIENTEDGE);
-        add = child(L"BUTTON", L"添加", WS_TABSTOP | BS_OWNERDRAW, Add);
-        list = child(WC_LISTVIEWW, L"待办任务", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL |
-                     LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER, List, WS_EX_CLIENTEDGE);
-        remove = child(L"BUTTON", L"删除所选", WS_TABSTOP | BS_PUSHBUTTON, Remove);
-        mode = child(L"COMBOBOX", L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, Mode);
-        status = child(L"STATIC", L"", SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS, Status);
-        close = child(L"BUTTON", L"关闭", WS_TABSTOP | BS_PUSHBUTTON, Close);
-        if (!paper || !input || !add || !list || !remove || !mode || !status || !close) return false;
+        mode = button(Mode, L"窗口模式", glass::ButtonKind::Mode);
+        close = button(Close, L"关闭", glass::ButtonKind::Close);
+        undo = button(Undo, L"撤销删除", glass::ButtonKind::Undo);
+        remove = button(Remove, L"删除选中任务", glass::ButtonKind::Remove);
+        status = child(L"STATIC", L"", SS_OWNERDRAW, Status);
+        list = child(WC_LISTVIEWW, L"任务列表",
+                     WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER, List);
+        input = child(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, Input);
+        add = button(Add, L"添加待办", glass::ButtonKind::Add);
+        if (!mode || !close || !undo || !remove || !status || !list || !input || !add) return false;
+        if (!inputName.attach(input)) return false;
+        preferences();
         SendMessageW(input, EM_SETLIMITTEXT, 500, 0);
-        SendMessageW(input, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"输入待办，按回车添加"));
-        for (const auto* label : {L"普通窗口", L"嵌入桌面", L"置顶"})
-            SendMessageW(mode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
-        SendMessageW(mode, CB_SETCURSEL, 0, 0);
+        SendMessageW(input, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
+        if (!glass::attachEntryHint(input, surface, L"添加一项待办…")) return false;
+        glass::setModeLabel(mode, 0);
         ListView_SetExtendedListViewStyle(list, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
         LVCOLUMNW column{};
         column.mask = LVCF_WIDTH;
-        column.cx = px(300);
+        column.cx = px(320);
         ListView_InsertColumn(list, 0, &column);
-        setFonts();
-        if (!store.open(dataDirectory) || !reload()) {
+        if (!rows.attach(list, tasks)) return false;
+        updateFont();
+        ShowWindow(undo, SW_HIDE);
+        ShowWindow(remove, SW_HIDE);
+        if (!store.open(dataDirectory) || !reload(false)) {
             showError(L"无法打开待办数据。\n" + store.error());
             return false;
         }
+        ready = true;
+        refreshDate();
+        layout();
         return true;
     }
 
     void layout() {
-        RECT rect{};
-        GetClientRect(hwnd, &rect);
-        const int w = rect.right, h = rect.bottom, gap = px(8), margin = px(14);
-        const int btn = px(58), selector = px(100);
-        const int bar = px(30), editY = h - margin - 2 * bar - gap;
-        MoveWindow(close, w-margin-btn, margin, btn, bar, TRUE);
-        MoveWindow(mode, w-margin-btn-gap-selector, margin, selector, px(135), TRUE);
-        const int listY = margin + bar + px(13);
-        MoveWindow(list, margin, listY, w-2*margin, std::max(0,editY-listY-gap), TRUE);
-        RECT listRect{};
-        GetClientRect(list, &listRect);
-        ListView_SetColumnWidth(list, 0, std::max(1L,listRect.right-2));
-        MoveWindow(input, margin, editY, w-2*margin-btn-gap, bar, TRUE);
-        MoveWindow(add, w-margin-btn, editY, btn, bar, TRUE);
-        MoveWindow(status, margin, h-margin-bar, w-2*margin-px(112), bar, TRUE);
-        MoveWindow(remove, w-margin-px(86), h-margin-bar, px(86), bar, TRUE);
-        InvalidateRect(hwnd, nullptr, TRUE);
+        if (!ready) return;
+        RECT r{};
+        GetClientRect(hwnd, &r);
+        const int width = r.right, height = r.bottom;
+        if (width <= 0 || height <= 0) return;
+        const bool small = height < px(390);
+        surface.compact = small;
+        rows.setCompact(small);
+        surface.dpi = dpi;
+        const int margin = px(16), left = px(23);
+        auto move = [](HWND c, int x, int y, int w, int h) {
+            MoveWindow(c, x, y, std::max(0, w), std::max(0, h), FALSE);
+        };
+        const int toolY = px(small ? 12 : 16), toolH = px(34);
+        move(close, width - margin - toolH, toolY, toolH, toolH);
+        move(mode, width - margin - toolH - px(8 + 107), toolY, px(107), toolH);
+
+        const int cardY = px(small ? 98 : 152), footerH = px(small ? 46 : 52);
+        RECT composer{margin, height - margin - footerH, width - margin, height - margin};
+        RECT card{margin, cardY, width - margin, composer.top - px(10)};
+        auto& l = surface.layout;
+        l.listCard = card;
+        l.composer = composer;
+        const int inset = px(9);
+        move(list, card.left + inset, card.top + inset, card.right - card.left - 2 * inset,
+             card.bottom - card.top - 2 * inset);
+        RECT lr{};
+        GetClientRect(list, &lr);
+        ListView_SetColumnWidth(list, 0, std::max(1L, lr.right - 1));
+
+        const int actionSize = px(small ? 32 : 36);
+        const int centerY = (composer.top + composer.bottom) / 2;
+        move(add, composer.right - px(9) - actionSize, centerY - actionSize / 2, actionSize, actionSize);
+        const int editHeight = px(24);
+        l.inputBox = {composer.left + px(18), centerY - editHeight / 2 + px(1),
+                      composer.right - px(20) - actionSize, centerY - editHeight / 2 + px(1) + editHeight};
+        move(input, l.inputBox.left, l.inputBox.top, l.inputBox.right - l.inputBox.left, editHeight);
+
+        int actionX = width - margin;
+        const int actionsY = px(small ? 61 : 102);
+        if (ListView_GetSelectedCount(list) > 0) {
+            actionX -= px(34);
+            move(remove, actionX, actionsY, px(34), px(32));
+            actionX -= px(6);
+        }
+        if (deleted) {
+            actionX -= px(59);
+            move(undo, actionX, actionsY, px(59), px(32));
+            actionX -= px(6);
+        }
+        const int statusY = px(small ? 68 : 107);
+        surface.statusRect = {left, statusY, actionX - px(4), statusY + px(22)};
+        move(status, left, statusY, surface.statusRect.right - left, px(22));
+        const int trackY = px(small ? 108 : 136);
+        l.progress = small ? RECT{} : RECT{left, trackY, left + px(86), trackY + px(4)};
+        if (!surface.colors.backdrop && !surface.colors.highContrast &&
+            (width != clipWidth || height != clipHeight)) {
+            clipWidth = width;
+            clipHeight = height;
+            HRGN region = CreateRoundRectRgn(0, 0, width + 1, height + 1, px(40), px(40));
+            if (region && SetWindowRgn(hwnd, region, FALSE))
+                clipped = true;
+            else if (region)
+                DeleteObject(region);
+        }
+        invalidate();
+        RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
     }
 
-    void countText() {
-        int complete = static_cast<int>(std::count_if(tasks.begin(), tasks.end(),
-            [](const Task& t) { return t.done; }));
-        const auto text = std::to_wstring(tasks.size()-complete) + L" 项待办   ·   "
-                        + std::to_wstring(complete) + L" 项已完成";
-        SetWindowTextW(status, text.c_str());
+    void updateActions() {
+        const bool selected = ListView_GetSelectedCount(list) > 0;
+        EnableWindow(remove, selected);
+        bool changed = ((GetWindowLongW(remove, GWL_STYLE) & WS_VISIBLE) != 0) != selected ||
+                       ((GetWindowLongW(undo, GWL_STYLE) & WS_VISIBLE) != 0) != deleted.has_value();
+        ShowWindow(remove, selected ? SW_SHOWNA : SW_HIDE);
+        ShowWindow(undo, deleted ? SW_SHOWNA : SW_HIDE);
+        if (changed && ready) layout();
     }
 
-    bool reload() {
+    void finishProgress() {
+        KillTimer(hwnd, ProgressTimer);
+        surface.progress = progressTo;
+        InvalidateRect(hwnd, &surface.layout.progress, FALSE);
+    }
+
+    void advanceProgress() {
+        float t = std::min(1.f, static_cast<float>(GetTickCount64() - progressStart) / 180.f);
+        float remaining = 1.f - t;
+        surface.progress = progressTo + (progressFrom - progressTo) * remaining * remaining * remaining;
+        if (t >= 1.f || IsIconic(hwnd) || !motion) finishProgress();
+        InvalidateRect(hwnd, &surface.layout.progress, FALSE);
+    }
+
+    void counts(bool animate) {
+        const auto done = std::count_if(tasks.begin(), tasks.end(), [](const Task& t) { return t.done; });
+        const float value = tasks.empty() ? 0.f : float(done) / float(tasks.size());
+        if (value != progressTo || !animate) {
+            progressFrom = surface.progress;
+            progressTo = value;
+            progressStart = GetTickCount64();
+            if (!motion || !animate || surface.compact || IsIconic(hwnd) ||
+                !SetTimer(hwnd, ProgressTimer, 16, nullptr))
+                finishProgress();
+        }
+        setStatus(std::to_wstring(tasks.size() - done) + L" 项待办   ·   " + std::to_wstring(done) +
+                  L" 项已完成");
+    }
+
+    bool reload(bool animate = true) {
         std::vector<Task> next;
         if (!store.list(next)) return false;
         populating = true;
@@ -143,51 +297,95 @@ struct Widget {
             LVITEMW item{};
             item.mask = LVIF_TEXT;
             item.iItem = i;
-            item.pszText = const_cast<wchar_t*>(tasks[i].title.c_str());
+            item.pszText = tasks[i].title.data();
             ListView_InsertItem(list, &item);
             ListView_SetCheckState(list, i, tasks[i].done);
         }
         SendMessageW(list, WM_SETREDRAW, TRUE, 0);
-        InvalidateRect(list, nullptr, TRUE);
         populating = false;
-        EnableWindow(remove, FALSE);
-        countText();
+        rows.refreshed();
+        updateActions();
+        counts(animate);
         return true;
+    }
+
+    void selectRow(int index) {
+        if (index < 0 || index >= static_cast<int>(tasks.size())) return;
+        ListView_SetItemState(list, index, LVIS_FOCUSED | LVIS_SELECTED, LVIS_FOCUSED | LVIS_SELECTED);
+        ListView_EnsureVisible(list, index, FALSE);
     }
 
     void addTask() {
         const int n = GetWindowTextLengthW(input);
         if (!n) return;
-        std::wstring text(n+1, L'\0');
-        text.resize(GetWindowTextW(input, text.data(), n+1));
+        std::wstring text(n + 1, L'\0');
+        text.resize(GetWindowTextW(input, text.data(), n + 1));
         auto start = std::find_if_not(text.begin(), text.end(), [](wchar_t c) { return std::iswspace(c); });
-        auto end = std::find_if_not(text.rbegin(), text.rend(), [](wchar_t c) { return std::iswspace(c); }).base();
-        if (start >= end) return;
-        if (!store.add(std::wstring(start, end))) { showError(store.error()); return; }
+        auto end =
+            std::find_if_not(text.rbegin(), text.rend(), [](wchar_t c) { return std::iswspace(c); }).base();
+        if (start >= end) {
+            SetFocus(input);
+            return;
+        }
+        if (!store.add(std::wstring(start, end))) {
+            showError(store.error());
+            return;
+        }
         SetWindowTextW(input, L"");
-        if (!reload()) { showError(store.error()); return; }
-        if (!tasks.empty()) ListView_EnsureVisible(list, static_cast<int>(tasks.size())-1, FALSE);
+        if (!reload()) {
+            showError(store.error());
+            return;
+        }
+        ListView_EnsureVisible(list, static_cast<int>(tasks.size()) - 1, FALSE);
         SetFocus(input);
     }
 
     void eraseSelected() {
-        int i = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+        const int i = ListView_GetNextItem(list, -1, LVNI_SELECTED);
         if (i < 0 || i >= static_cast<int>(tasks.size())) return;
-        if (!store.remove(tasks[i].id) || !reload()) showError(store.error());
+        if (!store.remove(tasks[i].id)) {
+            showError(store.error());
+            return;
+        }
+        deleted = tasks[i];
+        if (!reload()) {
+            showError(store.error());
+            return;
+        }
+        selectRow(std::min(i, static_cast<int>(tasks.size()) - 1));
+        SetFocus(tasks.empty() ? input : list);
+    }
+
+    void undoDelete() {
+        if (!deleted) return;
+        if (!store.restore(*deleted)) {
+            showError(store.error());
+            return;
+        }
+        const long long id = deleted->id;
+        deleted.reset();
+        if (!reload()) {
+            showError(store.error());
+            return;
+        }
+        auto it = std::find_if(tasks.begin(), tasks.end(), [id](const Task& t) { return t.id == id; });
+        selectRow(static_cast<int>(it - tasks.begin()));
         SetFocus(list);
     }
 
     void onItemChange(const NMLISTVIEW& v) {
         if (populating || !(v.uChanged & LVIF_STATE)) return;
-        EnableWindow(remove, ListView_GetSelectedCount(list) != 0);
+        if ((v.uNewState ^ v.uOldState) & LVIS_SELECTED) updateActions();
         if (v.iItem < 0 || v.iItem >= static_cast<int>(tasks.size()) ||
-            !((v.uNewState ^ v.uOldState) & LVIS_STATEIMAGEMASK)) return;
+            !((v.uNewState ^ v.uOldState) & LVIS_STATEIMAGEMASK))
+            return;
         Task& task = tasks[v.iItem];
         bool checked = (v.uNewState & LVIS_STATEIMAGEMASK) == INDEXTOSTATEIMAGEMASK(2);
         if (checked == task.done) return;
         if (store.setDone(task.id, checked)) {
             task.done = checked;
-            countText();
+            rows.completionChanged(v.iItem, checked);
+            counts(true);
         } else {
             populating = true;
             ListView_SetCheckState(list, v.iItem, task.done);
@@ -196,21 +394,36 @@ struct Widget {
         }
     }
 
-    void setMode(int id) {
+    void setMode(int id, bool startup = false) {
         std::wstring error;
         if (ApplyWindowMode(hwnd, originalOwner, id, error)) {
             currentMode = id;
-            countText();
-        } else {
-            SetWindowTextW(status, error.c_str());
+            counts(false);
+        } else if (!startup) {
+            setStatus(error);
         }
-        SendMessageW(mode, CB_SETCURSEL, currentMode, 0);
+        glass::setModeLabel(mode, currentMode);
+    }
+
+    LRESULT hitTest(POINT point) const {
+        ScreenToClient(hwnd, &point);
+        RECT r{};
+        GetClientRect(hwnd, &r);
+        int edge = px(6);
+        bool l = point.x < edge, t = point.y < edge, b = point.y >= r.bottom - edge,
+             right = point.x >= r.right - edge;
+        if (l) return t ? HTTOPLEFT : (b ? HTBOTTOMLEFT : HTLEFT);
+        if (right) return t ? HTTOPRIGHT : (b ? HTBOTTOMRIGHT : HTRIGHT);
+        if (t) return HTTOP;
+        if (b) return HTBOTTOM;
+        HWND child = ChildWindowFromPointEx(hwnd, point, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED);
+        if (point.y < surface.layout.listCard.top && (child == hwnd || child == status)) return HTCAPTION;
+        return HTCLIENT;
     }
 
     ~Widget() {
         if (font) DeleteObject(font);
-        if (heading) DeleteObject(heading);
-        if (paper) DeleteObject(paper);
+        if (field) DeleteObject(field);
     }
 };
 
@@ -220,88 +433,164 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         w->hwnd = hwnd;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(w));
     }
-    auto* w = reinterpret_cast<Widget*>(GetWindowLongPtrW(hwnd,GWLP_USERDATA));
-    if (!w) return DefWindowProcW(hwnd,msg,wp,lp);
+    auto* w = reinterpret_cast<Widget*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (!w) return DefWindowProcW(hwnd, msg, wp, lp);
     switch (msg) {
-    case WM_CREATE: return w->create() ? 0 : -1;
-    case WM_SIZE: if (w->input) w->layout(); return 0;
+    case WM_CREATE:
+        return w->create() ? 0 : -1;
+    case WM_NCCALCSIZE:
+        return 0;
+    case WM_SIZE:
+        if (wp != SIZE_MINIMIZED)
+            w->layout();
+        else
+            w->finishProgress();
+        return 0;
     case WM_DPICHANGED: {
         w->dpi = HIWORD(wp);
-        w->setFonts();
+        if (w->ready) w->updateFont();
         auto* r = reinterpret_cast<RECT*>(lp);
-        SetWindowPos(hwnd,nullptr,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOZORDER|SWP_NOACTIVATE);
+        SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
         w->layout();
         return 0;
     }
     case WM_GETMINMAXINFO: {
         auto* info = reinterpret_cast<MINMAXINFO*>(lp);
-        info->ptMinTrackSize = {w->px(350),w->px(255)};
+        info->ptMinTrackSize = {w->px(350), w->px(282)};
         return 0;
     }
-    case WM_NCHITTEST: {
-        LRESULT hit = DefWindowProcW(hwnd,msg,wp,lp);
-        if (hit != HTCLIENT) return hit;
-        POINT pt{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
-        ScreenToClient(hwnd,&pt);
-        RECT r{}; GetClientRect(hwnd,&r);
-        if (pt.y < w->px(50) && pt.x < r.right-w->px(194)) return HTCAPTION;
-        return HTCLIENT;
-    }
+    case WM_NCHITTEST:
+        if (w->ready) return w->hitTest({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+        break;
     case WM_PAINT: {
         PAINTSTRUCT ps{};
-        HDC dc = BeginPaint(hwnd,&ps);
-        FillRect(dc,&ps.rcPaint,w->paper ? w->paper : GetSysColorBrush(COLOR_WINDOW));
-        RECT title{w->px(14),w->px(10),w->px(154),w->px(49)};
-        auto old=SelectObject(dc,w->heading);
-        SetBkMode(dc,TRANSPARENT); SetTextColor(dc,Ink);
-        DrawTextW(dc,kName,-1,&title,DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX);
-        SelectObject(dc,old);
-        EndPaint(hwnd,&ps);
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT r{};
+        GetClientRect(hwnd, &r);
+        w->surface.blit(dc, r.right, r.bottom, ps.rcPaint, {ps.rcPaint.left, ps.rcPaint.top});
+        EndPaint(hwnd, &ps);
         return 0;
     }
-    case WM_ERASEBKGND: return 1;
-    case WM_CTLCOLORSTATIC:
-        if (reinterpret_cast<HWND>(lp)==w->status) {
-            auto dc = reinterpret_cast<HDC>(wp);
-            SetTextColor(dc,Muted); SetBkColor(dc,Paper);
-            return reinterpret_cast<LRESULT>(w->paper);
+    case WM_PRINTCLIENT: {
+        RECT r{};
+        GetClientRect(hwnd, &r);
+        w->surface.blit(reinterpret_cast<HDC>(wp), r.right, r.bottom, r, {0, 0});
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_CTLCOLOREDIT:
+        if (reinterpret_cast<HWND>(lp) == w->input) {
+            HDC dc = reinterpret_cast<HDC>(wp);
+            SetTextColor(dc, w->surface.colors.ink);
+            SetBkColor(dc, w->surface.colors.field);
+            return reinterpret_cast<LRESULT>(w->field);
         }
         break;
     case WM_DRAWITEM: {
-        auto* d=reinterpret_cast<DRAWITEMSTRUCT*>(lp);
-        if (d->CtlID!=Add) break;
-        auto brush=CreateSolidBrush((d->itemState&ODS_SELECTED) ? Ink : Accent);
-        FillRect(d->hDC,&d->rcItem,brush); DeleteObject(brush);
-        auto old=SelectObject(d->hDC,w->font);
-        SetTextColor(d->hDC,RGB(255,255,255)); SetBkMode(d->hDC,TRANSPARENT);
-        DrawTextW(d->hDC,L"添加",-1,&d->rcItem,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
-        SelectObject(d->hDC,old);
-        if(d->itemState&ODS_FOCUS) {RECT r=d->rcItem; InflateRect(&r,-3,-3); DrawFocusRect(d->hDC,&r);}
-        return TRUE;
+        auto* d = reinterpret_cast<DRAWITEMSTRUCT*>(lp);
+        if (!d || !w->ready) break;
+        if (d->CtlID == Status) {
+            RECT r{};
+            GetClientRect(hwnd, &r);
+            w->surface.blit(d->hDC, r.right, r.bottom, w->surface.statusRect, {0, 0});
+            return TRUE;
+        }
+        if (glass::drawButton(*d, w->surface, w->motion)) return TRUE;
+        break;
     }
     case WM_NOTIFY: {
-        auto* h=reinterpret_cast<NMHDR*>(lp);
-        if (h->hwndFrom==w->list && h->code==LVN_ITEMCHANGED)
+        auto* h = reinterpret_cast<NMHDR*>(lp);
+        LRESULT result{};
+        if (!h || !w->list) break;
+        if (w->ready && w->rows.onNotify(h, result)) return result;
+        if (h->hwndFrom == w->list && h->code == LVN_ITEMCHANGED)
             w->onItemChange(*reinterpret_cast<NMLISTVIEW*>(lp));
         break;
     }
     case WM_COMMAND:
+        if (LOWORD(wp) == Input && (HIWORD(wp) == EN_SETFOCUS || HIWORD(wp) == EN_KILLFOCUS)) {
+            w->surface.inputFocused = HIWORD(wp) == EN_SETFOCUS;
+            w->invalidate();
+            return 0;
+        }
+        if (HIWORD(wp) != BN_CLICKED) break;
         switch (LOWORD(wp)) {
-        case Add: if (HIWORD(wp)==BN_CLICKED) w->addTask(); return 0;
-        case Remove: if (HIWORD(wp)==BN_CLICKED) w->eraseSelected(); return 0;
-        case Mode: if (HIWORD(wp)==CBN_SELCHANGE) w->setMode(static_cast<int>(SendMessageW(w->mode,CB_GETCURSEL,0,0))); return 0;
-        case Close: if (HIWORD(wp)==BN_CLICKED) PostMessageW(hwnd,WM_CLOSE,0,0); return 0;
+        case Add:
+            w->addTask();
+            return 0;
+        case Remove:
+            w->eraseSelected();
+            return 0;
+        case Undo:
+            w->undoDelete();
+            return 0;
+        case Close:
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            return 0;
+        case Mode: {
+            int which = glass::chooseMode(w->mode, w->currentMode);
+            if (which >= 0) w->setMode(which);
+            return 0;
+        }
         }
         break;
-    case StartDesktop: w->setMode(1); return 0;
-    case WM_CLOSE: DestroyWindow(hwnd); return 0;
-    case WM_DESTROY: PostQuitMessage(0); return 0;
+    case WM_SETTINGCHANGE:
+    case WM_THEMECHANGED:
+    case WM_SYSCOLORCHANGE:
+    case WM_DWMCOMPOSITIONCHANGED:
+    case WM_DWMCOLORIZATIONCOLORCHANGED:
+        if (w->ready) w->preferences();
+        break;
+    case WM_TIMER:
+        if (wp == ProgressTimer) w->advanceProgress();
+        if (wp == DateTimer) w->refreshDate();
+        return 0;
+    case WM_TIMECHANGE:
+        if (w->ready) w->refreshDate();
+        break;
+    case StartDesktop:
+        w->setMode(1, true);
+        if (GetForegroundWindow() == hwnd) SetFocus(w->input);
+        return 0;
+    case WM_SETFOCUS:
+        if (w->ready) SetFocus(w->input);
+        return 0;
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        w->inputName.clear();
+        PostQuitMessage(0);
+        return 0;
     }
-    return DefWindowProcW(hwnd,msg,wp,lp);
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+struct GraphicsSession {
+    ULONG_PTR token{};
+    GraphicsSession() {
+        Gdiplus::GdiplusStartupInput config;
+        Gdiplus::GdiplusStartup(&token, &config, nullptr);
+    }
+    ~GraphicsSession() {
+        if (token) Gdiplus::GdiplusShutdown(token);
+    }
+};
+
+bool composing(HWND edit) {
+    HIMC context = ImmGetContext(edit);
+    if (!context) return false;
+    bool active = ImmGetCompositionStringW(context, GCS_COMPSTR, nullptr, 0) > 0;
+    ImmReleaseContext(edit, context);
+    return active;
 }
 }
 
-int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int) {
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
+    GraphicsSession graphics;
+    if (!graphics.token) return 1;
     Widget w;
     constexpr wchar_t dataEnv[] = L"DESKTOP_TODO_TEST_DATA_DIR";
     const DWORD chars = GetEnvironmentVariableW(dataEnv, nullptr, 0);
@@ -312,41 +601,65 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int) {
         value.resize(copied);
         w.dataDirectory = value;
     }
-    HANDLE unique = w.dataDirectory.empty()
-        ? CreateMutexW(nullptr, FALSE, L"Local\\DesktopTodoWidget.Native.1") : nullptr;
-    if (unique && GetLastError()==ERROR_ALREADY_EXISTS) {
-        if (auto other=FindWindowW(kClass,nullptr)) {
-            if (IsIconic(other)) ShowWindow(other,SW_RESTORE);
+    HANDLE unique =
+        w.dataDirectory.empty() ? CreateMutexW(nullptr, FALSE, L"Local\\DesktopTodoWidget.Native.1") : nullptr;
+    if (unique && GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (auto other = FindWindowW(kClass, nullptr)) {
+            if (IsIconic(other)) ShowWindow(other, SW_RESTORE);
             SetForegroundWindow(other);
         }
         CloseHandle(unique);
         return 0;
     }
-    INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_LISTVIEW_CLASSES|ICC_STANDARD_CLASSES};
+    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES};
     if (!InitCommonControlsEx(&controls)) return 1;
     WNDCLASSEXW wc{};
-    wc.cbSize=sizeof(wc); wc.hInstance=instance; wc.lpfnWndProc=WindowProc; wc.lpszClassName=kClass;
-    wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);
-    wc.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(1)); wc.hIconSm=wc.hIcon;
+    wc.cbSize = sizeof(wc);
+    wc.hInstance = instance;
+    wc.lpfnWndProc = WindowProc;
+    wc.lpszClassName = kClass;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(1));
+    wc.hIconSm = wc.hIcon;
     if (!RegisterClassExW(&wc)) return 1;
     RECT area{};
-    SystemParametersInfoW(SPI_GETWORKAREA,0,&area,0);
-    const int dpi=effectiveDpi(GetDesktopWindow());
-    const int height=std::min<int>(area.bottom-area.top,MulDiv(410,dpi,96));
-    const int width=std::min<int>(area.right-area.left,MulDiv(410,dpi,96));
-    const int x=std::max<int>(area.left,area.right-width-MulDiv(28,dpi,96));
-    const int y=std::max<int>(area.top,area.top+MulDiv(40,dpi,96));
-    if (!CreateWindowExW(WS_EX_TOOLWINDOW,kClass,kName,WS_POPUP|WS_THICKFRAME|WS_CLIPCHILDREN,
-                         x,y,width,height,nullptr,nullptr,instance,&w)) return 1;
-    ShowWindow(w.hwnd,SW_SHOWNORMAL);
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0);
+    const int dpi = effectiveDpi(GetDesktopWindow());
+    const int height = std::min<int>(area.bottom - area.top, MulDiv(504, dpi, 96));
+    const int width = std::min<int>(area.right - area.left, MulDiv(448, dpi, 96));
+    const int x = std::max<int>(area.left, area.right - width - MulDiv(28, dpi, 96));
+    const int y = std::max<int>(area.top, area.top + MulDiv(40, dpi, 96));
+    if (!CreateWindowExW(WS_EX_TOOLWINDOW, kClass, kName, WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN, x, y,
+                         width, height, nullptr, nullptr, instance, &w))
+        return 1;
+    ShowWindow(w.hwnd, SW_SHOWNORMAL);
     UpdateWindow(w.hwnd);
-    PostMessageW(w.hwnd,StartDesktop,0,0);
+    PostMessageW(w.hwnd, StartDesktop, 0, 0);
     MSG m{};
-    while (GetMessageW(&m,nullptr,0,0)>0) {
-        if (m.message==WM_KEYDOWN && m.hwnd==w.input && m.wParam==VK_RETURN) {w.addTask();continue;}
-        if (m.message==WM_KEYDOWN && m.hwnd==w.list && m.wParam==VK_DELETE) {w.eraseSelected();continue;}
-        if (m.message==WM_KEYDOWN && m.wParam==VK_TAB && IsDialogMessageW(w.hwnd,&m)) continue;
-        TranslateMessage(&m); DispatchMessageW(&m);
+    while (GetMessageW(&m, nullptr, 0, 0) > 0) {
+        if (m.message == WM_KEYDOWN && m.wParam == VK_RETURN) {
+            if (m.hwnd == w.input && !composing(w.input)) {
+                w.addTask();
+                continue;
+            }
+            if (m.hwnd == w.mode || m.hwnd == w.close || m.hwnd == w.undo || m.hwnd == w.remove ||
+                m.hwnd == w.add) {
+                SendMessageW(m.hwnd, BM_CLICK, 0, 0);
+                continue;
+            }
+        }
+        if (m.message == WM_KEYDOWN && m.wParam == 'Z' && (GetKeyState(VK_CONTROL) & 0x8000) && w.deleted &&
+            (m.hwnd != w.input || GetWindowTextLengthW(w.input) == 0)) {
+            w.undoDelete();
+            continue;
+        }
+        if (m.message == WM_KEYDOWN && m.hwnd == w.list && m.wParam == VK_DELETE) {
+            w.eraseSelected();
+            continue;
+        }
+        if (m.message == WM_KEYDOWN && m.wParam == VK_TAB && IsDialogMessageW(w.hwnd, &m)) continue;
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
     }
     if (unique) CloseHandle(unique);
     return static_cast<int>(m.wParam);
