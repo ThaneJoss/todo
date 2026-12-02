@@ -27,9 +27,9 @@ ctest --test-dir build -C Release --output-on-failure
 可执行文件位于 `build/Release/DesktopTodo.exe`。离线环境可在配置命令中增加 `-DDESKTOPTODO_SQLITE_ARCHIVE=C:/deps/sqlite-amalgamation-3540100.zip`。构建安装包还需 Inno Setup 6：
 
 ```powershell
-& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=1.0.0 packaging/DesktopTodo.iss
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" packaging/DesktopTodo.iss
 ```
 
 ## 发布
 
-推送 `v主版本.次版本.修订号` 格式的 Git 标签可触发 GitHub Actions 构建、测试，随后将安装程序、便携版和 `SHA256SUMS.txt` 发布到对应的 GitHub Release。
+推送到 `main` 后，GitHub Actions 自动运行共享 CI 和 Windows 测试，再将安装包、便携版和 SHA-256 校验文件发布到 GitHub Releases。上方下载链接始终指向最新发布。
