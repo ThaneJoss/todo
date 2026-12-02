@@ -136,17 +136,30 @@ std::wstring windowText(HWND control) {
     return text;
 }
 
+std::string diagnosticText(HWND window) {
+    const auto value = windowText(window);
+    const int size = WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
+    std::string result(size, '\0');
+    if (size) WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), result.data(), size, nullptr, nullptr);
+    return result;
+}
+
 void checkModes(HWND window) {
     HWND button = control(window, kMode), status = control(window, kStatus);
     const std::wstring normal = L"窗口模式：普通窗口", top = L"窗口模式：置顶", desktop = L"窗口模式：嵌入桌面";
-    selectWindowMode(button, 0);
+    const auto choose = [&](int mode) {
+        selectWindowMode(button, mode);
+        std::cout << "mode=" << mode << " label=" << diagnosticText(button) << " status=" << diagnosticText(status)
+                  << " owner=" << GetWindow(window, GW_OWNER) << " style=" << GetWindowLongPtrW(window, GWL_EXSTYLE) << std::endl;
+    };
+    choose(0);
     waitFor([&] { return windowText(button) == normal; }, "could not choose ordinary mode");
     HWND initialOwner = GetWindow(window, GW_OWNER);
-    selectWindowMode(button, 2);
+    choose(2);
     waitFor([&] { return windowText(button) == top && (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST); },
             "topmost menu item did not set the accessible label and window style");
     const auto oldStatus = windowText(status);
-    selectWindowMode(button, 1);
+    choose(1);
     waitFor([&] { return windowText(button) == desktop || windowText(status) != oldStatus; },
             "desktop action did not update the mode or report a failure");
     if (windowText(button) == desktop) {
@@ -158,7 +171,7 @@ void checkModes(HWND window) {
                 !windowText(status).empty(), "desktop failure did not preserve the previous topmost mode");
         std::cout << "Desktop mode reported an unavailable host and retained the previous mode.\n";
     }
-    selectWindowMode(button, 0);
+    choose(0);
     waitFor([&] {
         return windowText(button) == normal && !(GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST) &&
                GetWindow(window, GW_OWNER) == initialOwner;
