@@ -1,0 +1,73 @@
+name: Release
+'on':
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  quality:
+    name: Quality
+    uses: ./.github/workflows/ci.yml
+
+  windows:
+    name: Windows
+    uses: ./.github/workflows/windows.yml
+
+  publish:
+    name: Publish release
+    needs: [quality, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download tested Windows files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.windows.outputs.artifact-id }}
+          path: dist
+          merge-multiple: true
+
+      - name: Verify, stage and publish release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TESTED_COMMIT: ${{ needs.windows.outputs.commit }}
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          files=(DesktopTodo-Setup-x64.exe DesktopTodo.exe)
+          expected="$RUNNER_TEMP/expected-sums.txt"
+          sha256sum "${files[@]}" > "$expected"
+          diff -u SHA256SUMS.txt "$expected"
+          [[ "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" == "$TESTED_COMMIT" ]]
+
+          # Include unpublished drafts so a failed upload can be resumed.
+          draft=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
+            jq -rs --arg tag "$TAG" 'add | .[] | select(.tag_name == $tag) | .draft')
+          if [[ -z "$draft" ]]; then
+            gh release create "$TAG" --verify-tag --draft --title "$TAG" --generate-notes
+            draft=true
+          fi
+          if [[ "$draft" == true ]]; then
+            gh release upload "$TAG" "${files[@]}" SHA256SUMS.txt --clobber
+          fi
+
+          # Verify the remote files even if this tag was already published on a previous run.
+          received=$(mktemp -d)
+          gh release download "$TAG" -D "$received" -p "${files[0]}" -p "${files[1]}" -p SHA256SUMS.txt
+          (cd "$received" && sha256sum "${files[@]}") > "$expected"
+          diff -u "$received/SHA256SUMS.txt" "$expected"
+          if [[ "$draft" == true ]]; then
+            diff -u SHA256SUMS.txt "$received/SHA256SUMS.txt"
+            gh release edit "$TAG" --draft=false
+          fi
+          gh release view "$TAG" --json url --jq .url >> "$GITHUB_STEP_SUMMARY"

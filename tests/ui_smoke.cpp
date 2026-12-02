@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <commctrl.h>
 
+#include <cwchar>
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
@@ -149,12 +150,9 @@ void checkModes(HWND window) {
     require(GetWindow(window, GW_OWNER) == initialOwner, "returning to ordinary mode did not restore the owner");
 }
 
-void clickFirstRow(HWND list, bool checkbox) {
-    // The list has no header. Scale the first row click for the actual window DPI.
-    const UINT dpi = GetDpiForWindow(list);
-    const auto point = MAKELPARAM(MulDiv(checkbox ? 9 : 60, dpi, 96), MulDiv(8, dpi, 96));
-    send(list, WM_LBUTTONDOWN, MK_LBUTTON, point);
-    send(list, WM_LBUTTONUP, 0, point);
+void pressKey(HWND window, WPARAM key) {
+    send(window, WM_KEYDOWN, key);
+    send(window, WM_KEYUP, key);
 }
 
 void run(const fs::path& exe) {
@@ -187,7 +185,8 @@ void run(const fs::path& exe) {
             const auto deadline = GetTickCount64() + 3000;
             while (send(list, LVM_GETITEMCOUNT) != 2 && GetTickCount64() < deadline) Sleep(20);
             require(send(list, LVM_GETITEMCOUNT) == 2, "Enter did not append a second task");
-            clickFirstRow(list, true);
+            pressKey(list, VK_HOME);
+            pressKey(list, VK_SPACE);
             require(send(list, LVM_GETITEMSTATE, 0, LVIS_STATEIMAGEMASK) == INDEXTOSTATEIMAGEMASK(2),
                     "checkbox did not mark the first task complete");
             checkModes(app.window);
@@ -196,7 +195,7 @@ void run(const fs::path& exe) {
                     send(list, LVM_GETITEMSTATE, 0, LVIS_STATEIMAGEMASK) == INDEXTOSTATEIMAGEMASK(2),
                     "restart did not restore the tasks and checked state");
             HWND erase = control(app.window, kDelete);
-            clickFirstRow(list, false);
+            pressKey(list, VK_HOME);
             require(IsWindowEnabled(erase) != FALSE, "selecting a task did not enable Delete");
             send(erase, BM_CLICK);
             require(send(list, LVM_GETITEMCOUNT) == 1 &&
