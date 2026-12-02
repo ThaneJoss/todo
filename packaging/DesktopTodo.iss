@@ -2,10 +2,10 @@
   #define AppVersion "1.0.0"
 #endif
 #ifndef SourceExe
-  #define SourceExe SourcePath + "..\build\Release\DesktopTodo.exe"
+  #define SourceExe AddBackslash(SourcePath) + "..\build\Release\DesktopTodo.exe"
 #endif
 #ifndef OutputDir
-  #define OutputDir SourcePath + "..\dist"
+  #define OutputDir AddBackslash(SourcePath) + "..\dist"
 #endif
 
 [Setup]
