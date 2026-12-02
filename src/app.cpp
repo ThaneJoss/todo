@@ -20,13 +20,16 @@
 #include "glass_controls.h"
 #include "task_list_view.h"
 #include "widget_surface.h"
+#include "layered_presenter.h"
 
 namespace {
 constexpr wchar_t kName[] = L"桌面待办";
 constexpr wchar_t kClass[] = L"DesktopTodoNativeWindow";
 enum ControlId { Input = 101, Add, List, Remove, Mode, Status, Close, Undo };
 constexpr UINT StartDesktop = WM_APP + 1;
-constexpr UINT_PTR ProgressTimer = 1, DateTimer = 2;
+constexpr UINT PresentGlass = WM_APP + 2;
+constexpr UINT RefreshMaterial = WM_APP + 3;
+constexpr UINT_PTR ProgressTimer = 1, DateTimer = 2, CaretTimer = 3, LightTimer = 4;
 
 int effectiveDpi(HWND window) {
     using GetDpi = UINT(WINAPI*)(HWND);
@@ -47,7 +50,10 @@ struct Widget {
     InputAccessibleName inputName;
     HWND hwnd{}, originalOwner{}, input{}, add{}, list{}, remove{}, undo{}, mode{}, status{}, close{};
     HFONT font{};
-    HBRUSH field{};
+    window_material::Mode material = window_material::Mode::Opaque;
+    LayeredPresenter presenter;
+    bool framePending = false, materialPending = false, caretOn = false, lightPending = false;
+    float lightX = .24f, lightY = .12f;
     int dpi = 96, currentMode = 0, clipWidth = -1, clipHeight = -1;
     bool populating = false, motion = false, updatingTheme = false, clipped = false, ready = false;
     float progressFrom = 0, progressTo = 0;
@@ -93,6 +99,7 @@ struct Widget {
         surface.invalidate();
         InvalidateRect(hwnd, nullptr, FALSE);
         if (status) InvalidateRect(status, nullptr, FALSE);
+        requestFrame();
     }
 
     void setStatus(const std::wstring& text) {
@@ -112,7 +119,99 @@ struct Widget {
         if (old) DeleteObject(old);
     }
 
-    void preferences() {
+    bool usesLayeredWindow() const { return material == window_material::Mode::Layered; }
+
+    void requestFrame() {
+        if (ready && usesLayeredWindow() && !framePending && !IsIconic(hwnd))
+            framePending = PostMessageW(hwnd, PresentGlass, 0, 0) != FALSE;
+    }
+
+    void resetCaret() {
+        KillTimer(hwnd, CaretTimer);
+        caretOn = usesLayeredWindow() && GetFocus() == input && !IsIconic(hwnd);
+        UINT delay = GetCaretBlinkTime();
+        if (caretOn && delay && delay != INFINITE) SetTimer(hwnd, CaretTimer, delay, nullptr);
+        requestFrame();
+    }
+
+    void present() {
+        framePending = false;
+        if (!ready || !usesLayeredWindow() || IsIconic(hwnd)) return;
+        RECT bounds{};
+        GetClientRect(hwnd, &bounds);
+        if (IsRectEmpty(&bounds)) return;
+        if (!presenter.present(hwnd, surface, input, list, caretOn)) preferences(true);
+    }
+
+    void trackLight(HWND source, LPARAM coordinates) {
+        if (!ready || !motion || !surface.colors.backdrop) return;
+        POINT point{GET_X_LPARAM(coordinates), GET_Y_LPARAM(coordinates)};
+        MapWindowPoints(source, hwnd, &point, 1);
+        RECT bounds{};
+        GetClientRect(hwnd, &bounds);
+        if (IsRectEmpty(&bounds)) return;
+        // Limit material redraws to changes the eye can distinguish on a small widget.
+        float x = std::clamp(MulDiv(point.x, 12, bounds.right), 0, 12) / 12.f;
+        float y = std::clamp(MulDiv(point.y, 12, bounds.bottom), 0, 12) / 12.f;
+        if (x == lightX && y == lightY) return;
+        lightX = x;
+        lightY = y;
+        if (!lightPending) lightPending = SetTimer(hwnd, LightTimer, 32, nullptr) != 0;
+    }
+
+    static LRESULT CALLBACK relayChild(HWND child, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id,
+                                       DWORD_PTR data) {
+        auto* w = reinterpret_cast<Widget*>(data);
+        if (msg == WM_NCDESTROY) {
+            RemoveWindowSubclass(child, relayChild, id);
+            return DefSubclassProc(child, msg, wp, lp);
+        }
+        if (msg == WM_MOUSEMOVE) w->trackLight(child, lp);
+        if (w->ready && w->usesLayeredWindow()) {
+            // The HWND still owns interaction and accessibility. Its visible pixels
+            // are rendered once by the presenter in response to WM_PRINTCLIENT.
+            if (msg == WM_PAINT && !wp) {
+                PAINTSTRUCT ps{};
+                BeginPaint(child, &ps);
+                EndPaint(child, &ps);
+                w->requestFrame();
+                return 0;
+            }
+            if (msg == WM_NCPAINT || msg == WM_ERASEBKGND) {
+                if (msg == WM_NCPAINT) w->requestFrame();
+                return msg == WM_ERASEBKGND;
+            }
+        }
+        LRESULT result = DefSubclassProc(child, msg, wp, lp);
+        if (!w->ready || !w->usesLayeredWindow()) return result;
+        switch (msg) {
+        case WM_KEYDOWN:
+        case WM_CHAR:
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONUP:
+        case WM_SETTEXT:
+        case EM_SETSEL:
+        case WM_IME_COMPOSITION:
+        case WM_IME_ENDCOMPOSITION:
+            if (child == w->input && GetFocus() == child)
+                w->resetCaret();
+            else
+                w->requestFrame();
+            break;
+        case WM_SETFOCUS:
+        case WM_KILLFOCUS:
+        case WM_MOUSEWHEEL:
+        case WM_VSCROLL:
+        case WM_HSCROLL:
+        case WM_MOUSELEAVE:
+        case BM_SETSTATE:
+            w->requestFrame();
+            break;
+        }
+        return result;
+    }
+
+    void preferences(bool forceOpaque = false, bool refreshPalette = false) {
         if (updatingTheme) return;
         updatingTheme = true;
         HIGHCONTRASTW contrast{sizeof(contrast)};
@@ -120,21 +219,34 @@ struct Widget {
         const bool high = (contrast.dwFlags & HCF_HIGHCONTRASTON) != 0;
         BOOL animate = FALSE;
         SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0);
-        motion = animate && !high;
-        if (clipped) {
-            SetWindowRgn(hwnd, nullptr, FALSE);
-            clipped = false;
-        }
-        bool backdrop = window_material::apply(hwnd, high, input);
-        surface.colors = glass::theme(window_material::prefersDark(), high, backdrop);
-        if (field) DeleteObject(field);
-        field = CreateSolidBrush(surface.colors.field);
-        if (!motion) finishProgress();
-        clipWidth = -1;
-        if (ready) {
-            rows.configure(surface.colors, dpi, font, motion);
-            layout();
-            RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+        const bool nextMotion = animate && !high;
+        const bool dark = window_material::prefersDark();
+        auto previous = material;
+        material = window_material::apply(hwnd, high, forceOpaque);
+        const bool changed = material != previous || surface.colors.dark != dark ||
+                             surface.colors.highContrast != high || motion != nextMotion;
+        if (changed || !ready || refreshPalette) {
+            motion = nextMotion;
+            if (clipped) {
+                clipped = false;
+                SetWindowRgn(hwnd, nullptr, FALSE);
+            }
+            surface.colors = glass::theme(dark, high, material != window_material::Mode::Opaque);
+            if (!usesLayeredWindow()) presenter.release();
+            if (!motion) {
+                KillTimer(hwnd, LightTimer);
+                lightPending = false;
+                lightX = .24f;
+                lightY = .12f;
+                surface.setLight(lightX, lightY);
+                finishProgress();
+            }
+            clipWidth = -1;
+            if (ready) {
+                resetCaret();
+                rows.configure(surface.colors, dpi, font, motion);
+                layout();
+            }
         }
         updatingTheme = false;
     }
@@ -163,7 +275,9 @@ struct Widget {
         column.mask = LVCF_WIDTH;
         column.cx = px(320);
         ListView_InsertColumn(list, 0, &column);
-        if (!rows.attach(list, tasks)) return false;
+        if (!rows.attach(list, tasks, surface)) return false;
+        for (HWND child : {mode, close, list, input, add, remove, undo, status})
+            if (!SetWindowSubclass(child, relayChild, 1, reinterpret_cast<DWORD_PTR>(this))) return false;
         updateFont();
         ShowWindow(undo, SW_HIDE);
         ShowWindow(remove, SW_HIDE);
@@ -261,6 +375,7 @@ struct Widget {
         KillTimer(hwnd, ProgressTimer);
         surface.progress = progressTo;
         InvalidateRect(hwnd, &surface.layout.progress, FALSE);
+        requestFrame();
     }
 
     void advanceProgress() {
@@ -269,6 +384,7 @@ struct Widget {
         surface.progress = progressTo + (progressFrom - progressTo) * remaining * remaining * remaining;
         if (t >= 1.f || IsIconic(hwnd) || !motion) finishProgress();
         InvalidateRect(hwnd, &surface.layout.progress, FALSE);
+        requestFrame();
     }
 
     void counts(bool animate) {
@@ -423,7 +539,6 @@ struct Widget {
 
     ~Widget() {
         if (font) DeleteObject(font);
-        if (field) DeleteObject(field);
     }
 };
 
@@ -445,6 +560,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             w->layout();
         else
             w->finishProgress();
+        if (w->ready) w->resetCaret();
         return 0;
     case WM_DPICHANGED: {
         w->dpi = HIWORD(wp);
@@ -468,7 +584,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HDC dc = BeginPaint(hwnd, &ps);
         RECT r{};
         GetClientRect(hwnd, &r);
-        w->surface.blit(dc, r.right, r.bottom, ps.rcPaint, {ps.rcPaint.left, ps.rcPaint.top});
+        if (w->usesLayeredWindow())
+            w->requestFrame();
+        else
+            w->surface.blit(dc, r.right, r.bottom, ps.rcPaint, {ps.rcPaint.left, ps.rcPaint.top});
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -481,12 +600,9 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ERASEBKGND:
         return 1;
     case WM_CTLCOLOREDIT:
-        if (reinterpret_cast<HWND>(lp) == w->input) {
-            HDC dc = reinterpret_cast<HDC>(wp);
-            SetTextColor(dc, w->surface.colors.ink);
-            SetBkColor(dc, w->surface.colors.field);
-            return reinterpret_cast<LRESULT>(w->field);
-        }
+        if (reinterpret_cast<HWND>(lp) == w->input)
+            return reinterpret_cast<LRESULT>(
+                glass::entryColors(w->input, reinterpret_cast<HDC>(wp), w->surface));
         break;
     case WM_DRAWITEM: {
         auto* d = reinterpret_cast<DRAWITEMSTRUCT*>(lp);
@@ -512,6 +628,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_COMMAND:
         if (LOWORD(wp) == Input && (HIWORD(wp) == EN_SETFOCUS || HIWORD(wp) == EN_KILLFOCUS)) {
             w->surface.inputFocused = HIWORD(wp) == EN_SETFOCUS;
+            w->resetCaret();
             w->invalidate();
             return 0;
         }
@@ -536,16 +653,50 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         }
         break;
+    case WM_MOUSEMOVE:
+        w->trackLight(hwnd, lp);
+        break;
+    case WM_SHOWWINDOW:
+        if (wp) w->requestFrame();
+        break;
+    case PresentGlass:
+        w->present();
+        return 0;
+    case WM_ACTIVATE:
+    case WM_POWERBROADCAST:
+        if (w->ready && !w->materialPending)
+            w->materialPending = PostMessageW(hwnd, RefreshMaterial, 0, 0) != FALSE;
+        break;
+    case RefreshMaterial:
+        w->materialPending = false;
+        if (w->ready) w->preferences();
+        return 0;
     case WM_SETTINGCHANGE:
     case WM_THEMECHANGED:
     case WM_SYSCOLORCHANGE:
     case WM_DWMCOMPOSITIONCHANGED:
     case WM_DWMCOLORIZATIONCOLORCHANGED:
-        if (w->ready) w->preferences();
+        if (w->ready) w->preferences(false, true);
         break;
     case WM_TIMER:
         if (wp == ProgressTimer) w->advanceProgress();
         if (wp == DateTimer) w->refreshDate();
+        if (wp == CaretTimer) {
+            if (!w->usesLayeredWindow() || GetFocus() != w->input || IsIconic(hwnd))
+                w->resetCaret();
+            else {
+                w->caretOn = !w->caretOn;
+                w->requestFrame();
+            }
+        }
+        if (wp == LightTimer) {
+            KillTimer(hwnd, LightTimer);
+            w->lightPending = false;
+            if (w->motion && w->surface.colors.backdrop && w->surface.setLight(w->lightX, w->lightY)) {
+                RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+                w->requestFrame();
+            }
+        }
         return 0;
     case WM_TIMECHANGE:
         if (w->ready) w->refreshDate();
@@ -561,6 +712,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
+        w->ready = false;
         w->inputName.clear();
         PostQuitMessage(0);
         return 0;
@@ -632,6 +784,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
     if (!CreateWindowExW(WS_EX_TOOLWINDOW, kClass, kName, WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN, x, y,
                          width, height, nullptr, nullptr, instance, &w))
         return 1;
+    if (w.usesLayeredWindow()) w.present();
     ShowWindow(w.hwnd, SW_SHOWNORMAL);
     UpdateWindow(w.hwnd);
     PostMessageW(w.hwnd, StartDesktop, 0, 0);

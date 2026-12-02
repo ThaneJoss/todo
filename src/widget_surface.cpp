@@ -62,6 +62,15 @@ void WidgetSurface::release() {
 
 WidgetSurface::~WidgetSurface() { release(); }
 
+bool WidgetSurface::setLight(float x, float y) {
+    x = std::clamp(x, 0.0f, 1.0f);
+    y = std::clamp(y, 0.0f, 1.0f);
+    if (x == light_.x && y == light_.y) return false;
+    light_ = {x, y};
+    invalidate();
+    return true;
+}
+
 void WidgetSurface::cacheProgressBackground() {
     const RECT bounds{0, 0, width_, height_};
     IntersectRect(&progressBounds_, &layout.progress, &bounds);
@@ -94,8 +103,8 @@ void WidgetSurface::updateProgress() {
     paintedProgress_ = progress;
 }
 
-void WidgetSurface::blit(HDC dest, int w, int h, RECT source, POINT origin) {
-    if (w <= 0 || h <= 0 || source.bottom <= source.top || source.right <= source.left) return;
+HDC WidgetSurface::prepare(HDC reference, int w, int h) {
+    if (w <= 0 || h <= 0) return nullptr;
     if (w != width_ || h != height_ || !bitmap_) {
         release();
         BITMAPINFO info{};
@@ -106,11 +115,11 @@ void WidgetSurface::blit(HDC dest, int w, int h, RECT source, POINT origin) {
         info.bmiHeader.biBitCount = 32;
         info.bmiHeader.biCompression = BI_RGB;
         void* pixels = nullptr;
-        dc_ = CreateCompatibleDC(dest);
-        bitmap_ = CreateDIBSection(dest, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
+        dc_ = CreateCompatibleDC(reference);
+        bitmap_ = CreateDIBSection(reference, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
         if (!dc_ || !bitmap_ || !pixels) {
             release();
-            return;
+            return nullptr;
         }
         previous_ = SelectObject(dc_, bitmap_);
         pixels_ = static_cast<DWORD*>(pixels);
@@ -123,12 +132,30 @@ void WidgetSurface::blit(HDC dest, int w, int h, RECT source, POINT origin) {
         GdiFlush();
         if (dirty_) {
             glass::paint(reinterpret_cast<BYTE*>(pixels_), w, h, dpi, colors, layout, inputFocused, drawHeader,
-                         this);
+                         this, light_);
             cacheProgressBackground();
             dirty_ = false;
         }
         updateProgress();
     }
-    BitBlt(dest, origin.x, origin.y, source.right - source.left, source.bottom - source.top, dc_, source.left,
-           source.top, SRCCOPY);
+    return dc_;
+}
+
+bool WidgetSurface::sample(HWND child, HDC destination, RECT childArea, POINT destinationOrigin) {
+    const HWND root = GetAncestor(child, GA_ROOT);
+    RECT client{};
+    if (!root || !GetClientRect(root, &client) || IsRectEmpty(&childArea)) return false;
+    const HDC background = prepare(destination, client.right, client.bottom);
+    if (!background) return false;
+    POINT source{childArea.left, childArea.top};
+    MapWindowPoints(child, root, &source, 1);
+    return BitBlt(destination, destinationOrigin.x, destinationOrigin.y, childArea.right - childArea.left,
+                  childArea.bottom - childArea.top, background, source.x, source.y, SRCCOPY) != FALSE;
+}
+
+void WidgetSurface::blit(HDC dest, int w, int h, RECT source, POINT origin) {
+    if (!IsRectEmpty(&source) && prepare(dest, w, h)) {
+        BitBlt(dest, origin.x, origin.y, source.right - source.left, source.bottom - source.top, dc_,
+               source.left, source.top, SRCCOPY);
+    }
 }

@@ -1,12 +1,16 @@
 #pragma once
-#include <windows.h>
-#include <commctrl.h>
+#include "glass_canvas.h"
 #include <array>
+#include <commctrl.h>
 #include <string>
 #include <vector>
-#include "glass_canvas.h"
+#include <windows.h>
 
 struct Task;
+class WidgetSurface;
+namespace Gdiplus {
+class Font;
+}
 
 namespace glass {
 
@@ -17,7 +21,7 @@ public:
     TaskListView& operator=(const TaskListView&) = delete;
     ~TaskListView();
 
-    bool attach(HWND list, const std::vector<Task>& tasks);
+    bool attach(HWND list, const std::vector<Task>& tasks, WidgetSurface& surface);
     void configure(const Theme& theme, int dpi, HFONT font, bool animate);
     void setCompact(bool compact);
     bool onNotify(const NMHDR* notification, LRESULT& result);
@@ -35,6 +39,7 @@ private:
 
     HWND list_{}, tip_{};
     const std::vector<Task>* tasks_{};
+    WidgetSurface* surface_{};
     Theme theme_{};
     HFONT font_{};
     HIMAGELIST spacer_{}, previousImages_{};
@@ -57,9 +62,9 @@ private:
     int hitRow(POINT p, bool checkOnly) const;
     void updateTip(POINT p);
     void hideTip();
-    void drawRow(HDC dc, int row, const RECT& bounds);
-    void drawEmpty(HDC dc, RECT area);
-    void drawOpaque(HDC dc, const RECT& clip);
+    void drawRow(Gdiplus::Graphics& g, const Gdiplus::Font& font, int row, int width, int height);
+    void drawEmpty(Gdiplus::Graphics& g, const Gdiplus::Font& font, int width, int height);
+    void paint(HDC dc, const RECT& clip);
 };
 
 } // namespace glass

@@ -3,7 +3,6 @@
 #include <objidl.h>
 #include <gdiplus.h>
 #include <algorithm>
-#include <array>
 #include <cmath>
 
 #include "glass_canvas.h"
@@ -28,24 +27,24 @@ Theme theme(bool dark, bool highContrast, bool backdrop) {
         return {true,
                 false,
                 backdrop,
-                RGB(239, 243, 255),
-                RGB(175, 186, 212),
-                RGB(158, 183, 255),
-                RGB(36, 44, 66),
-                RGB(42, 51, 75),
-                RGB(55, 69, 104),
-                RGB(78, 92, 124)};
+                RGB(249, 252, 255),
+                RGB(224, 235, 239),
+                RGB(151, 216, 243),
+                RGB(14, 23, 30),
+                RGB(19, 29, 37),
+                RGB(48, 76, 88),
+                RGB(130, 156, 169)};
     }
     return {false,
             false,
             backdrop,
-            RGB(30, 39, 62),
-            RGB(78, 91, 117),
-            RGB(65, 88, 174),
-            RGB(241, 245, 253),
-            RGB(248, 250, 255),
-            RGB(219, 228, 249),
-            RGB(169, 183, 209)};
+            RGB(16, 28, 38),
+            RGB(36, 48, 59),
+            RGB(27, 76, 130),
+            RGB(246, 250, 250),
+            RGB(249, 252, 252),
+            RGB(197, 222, 230),
+            RGB(111, 140, 153)};
 }
 
 namespace {
@@ -67,123 +66,110 @@ void roundedPath(GraphicsPath& path, RectF r, float radius) {
     path.CloseFigure();
 }
 
-struct Curve {
-    PointF p0, p1, p2, p3;
-};
-
-// One continuous cut-glass strip. Its first pass goes behind the lifted
-// left-hand turn, then the front face emerges and sweeps out to the right.
-const Curve ribbon[] = {{{-2, 100}, {28, 107}, {111, 85}, {148, 48}},
-                        {{148, 48}, {181, 19}, {136, 6}, {105, 21}},
-                        {{105, 21}, {66, 39}, {73, 76}, {102, 89}},
-                        {{102, 89}, {140, 106}, {207, 82}, {251, 24}}};
-
-PointF ribbonPoint(float t, float across) {
-    int index = std::min(3, static_cast<int>(t));
-    float u = t - index, v = 1 - u;
-    const auto& c = ribbon[index];
-    float x = v * v * v * c.p0.X + 3 * v * v * u * c.p1.X + 3 * v * u * u * c.p2.X + u * u * u * c.p3.X;
-    float y = v * v * v * c.p0.Y + 3 * v * v * u * c.p1.Y + 3 * v * u * u * c.p2.Y + u * u * u * c.p3.Y;
-    float dx = v * v * (c.p1.X - c.p0.X) + 2 * v * u * (c.p2.X - c.p1.X) + u * u * (c.p3.X - c.p2.X);
-    float dy = v * v * (c.p1.Y - c.p0.Y) + 2 * v * u * (c.p2.Y - c.p1.Y) + u * u * (c.p3.Y - c.p2.Y);
-    float length = std::hypot(dx, dy);
-    float halfWidth =
-        4.0f + 8.0f * std::pow(std::sin(0.9f * t + 0.45f), 2.0f) + 4.0f * std::pow(std::sin(1.5f * t), 2.0f);
-    return {x - dy / length * halfWidth * across, y + dx / length * halfWidth * across};
+float reflectionBand(float distance, float halfWidth) {
+    const float x = distance / halfWidth;
+    const float envelope = std::max(0.f, 1.f - x * x);
+    return envelope * envelope;
 }
 
-constexpr int Samples = 76;
-void face(Graphics& g, Brush& fill, float begin, float end, float sideA, float sideB) {
-    std::array<PointF, 2 * (Samples + 1)> polygon;
-    for (int i = 0; i <= Samples; ++i) {
-        float t = begin + (end - begin) * i / Samples;
-        polygon[i] = ribbonPoint(t, sideA);
-        polygon[polygon.size() - 1 - i] = ribbonPoint(t, sideB);
-    }
-    g.FillPolygon(&fill, polygon.data(), static_cast<int>(polygon.size()));
+// Source-over on the existing BGRA premultiplied substrate. In particular,
+// lighting an already transparent edge must not make the entire pixel opaque.
+void glaze(BYTE* pixel, float amount, COLORREF source) {
+    const int a = static_cast<int>(std::clamp(amount, 0.f, 1.f) * 255.f + .5f);
+    if (!a) return;
+    const int rest = 255 - a;
+    pixel[0] = static_cast<BYTE>((GetBValue(source) * a + pixel[0] * rest + 127) / 255);
+    pixel[1] = static_cast<BYTE>((GetGValue(source) * a + pixel[1] * rest + 127) / 255);
+    pixel[2] = static_cast<BYTE>((GetRValue(source) * a + pixel[2] * rest + 127) / 255);
+    pixel[3] = static_cast<BYTE>(a + (pixel[3] * rest + 127) / 255);
 }
 
-void renderRibbon(Graphics& g, bool dark) {
-    const REAL stops[] = {0.0f, 0.23f, 0.48f, 0.72f, 1.0f};
-    const PointF start(-3, 103), end(251, 35);
-    const Color body[] = {Color(0, 142, 204, 255), Color(115, 126, 205, 239), Color(210, 166, 151, 239),
-                          Color(190, 145, 192, 249), Color(115, 139, 229, 232)};
-    const Color bottom[] = {Color(0, 81, 121, 207), Color(109, 113, 161, 204), Color(165, 131, 120, 183),
-                            Color(139, 129, 157, 209), Color(99, 111, 171, 185)};
-    const Color light[] = {Color(0, 255, 255, 255), Color(153, 235, 255, 255), Color(233, 255, 250, 255),
-                           Color(223, 224, 249, 255), Color(133, 227, 255, 255)};
-    const Color shade[] = {Color(0, 100, 160, 216), Color(77, 123, 194, 235), Color(138, 139, 117, 207),
-                           Color(118, 139, 173, 228), Color(64, 153, 224, 234)};
-    const Color darkBody[] = {Color(0, 111, 187, 223), Color(155, 90, 158, 197), Color(217, 142, 135, 217),
-                              Color(199, 99, 152, 218), Color(117, 121, 212, 219)};
-    const Color darkBottom[] = {Color(0, 91, 112, 184), Color(130, 77, 116, 166), Color(190, 91, 84, 141),
-                                Color(175, 88, 113, 163), Color(111, 79, 145, 158)};
-    LinearGradientBrush volume(start, end, body[0], body[4]);
-    LinearGradientBrush rim(start, end, bottom[0], bottom[4]);
-    LinearGradientBrush highlight(start, end, light[0], light[4]);
-    LinearGradientBrush refraction(start, end, shade[0], shade[4]);
-    volume.SetInterpolationColors(dark ? darkBody : body, stops, 5);
-    rim.SetInterpolationColors(dark ? darkBottom : bottom, stops, 5);
-    highlight.SetInterpolationColors(light, stops, 5);
-    refraction.SetInterpolationColors(shade, stops, 5);
-    volume.SetWrapMode(WrapModeTileFlipXY);
-    rim.SetWrapMode(WrapModeTileFlipXY);
-    highlight.SetWrapMode(WrapModeTileFlipXY);
-    refraction.SetWrapMode(WrapModeTileFlipXY);
-
-    // Split only at the rear corner, so the crossing is drawn back-to-front.
-    // The broad face is translucent; the trapped-light rim is much brighter.
-    const float breaks[] = {0.0f, 1.9f, 4.0f};
-    for (int part = 0; part < 2; ++part) {
-        float a = breaks[part], b = breaks[part + 1];
-        face(g, volume, a, b, -1.0f, 1.0f);
-        // A widening reflection fades along the bevel. Low-opacity overlapping
-        // bands keep a soft convex face between its two sharp optical edges.
-        const Color reflection[] = {Color(0, 230, 255, 255), Color(17, 228, 251, 253), Color(27, 239, 235, 255),
-                                    Color(22, 235, 250, 255), Color(13, 227, 254, 251)};
-        LinearGradientBrush bloom(start, end, reflection[0], reflection[4]);
-        bloom.SetInterpolationColors(reflection, stops, 5);
-        bloom.SetWrapMode(WrapModeTileFlipXY);
-        for (int i = 0; i < 7; ++i) face(g, bloom, a, b, -0.88f + 0.032f * i, 0.38f - 0.13f * i);
-        face(g, refraction, a, b, 0.35f, 0.82f);
-        face(g, rim, a, b, 0.76f, 1.0f);
-        face(g, highlight, a, b, -1.0f, -0.82f);
-        face(g, highlight, a, b, 0.63f, 0.70f);
+// Light on the bevel changes with the normal and its position relative to
+// the cursor. Only a narrow perimeter needs shading; the center stays clear.
+void lensEdges(BYTE* pixels, int w, int h, RectF box, float radius, float scale, Light light, bool outer,
+               bool focused, const Theme& t) {
+    if (box.Width < 2 || box.Height < 2) return;
+    radius = std::min({radius, box.Width / 2, box.Height / 2});
+    const float halfW = box.Width / 2, halfH = box.Height / 2;
+    const float inv = 1.f / scale;
+    const float depth = outer ? 5.2f : 3.9f;
+    const float lightX = -.64f + .77f * (light.x - .24f);
+    const float lightY = -.88f + .72f * (light.y - .12f);
+    const float x0 = box.X, x1 = box.GetRight(), y0 = box.Y, y1 = box.GetBottom();
+    const int left = std::max(0, static_cast<int>(std::floor((x0 - 1.f) * scale)));
+    const int right = std::min(w, static_cast<int>(std::ceil((x1 + 1.f) * scale)));
+    const int top = std::max(0, static_cast<int>(std::floor((y0 - 1.f) * scale)));
+    const int bottom = std::min(h, static_cast<int>(std::ceil((y1 + 1.f) * scale)));
+    const int interiorLeft = static_cast<int>(std::ceil((x0 + radius + 1.f) * scale));
+    const int interiorRight = static_cast<int>(std::floor((x1 - radius - 1.f) * scale));
+    for (int y = top; y < bottom; ++y) {
+        const float py = (y + .5f) * inv;
+        const float cy = py - y0 - halfH, qy = std::abs(cy) - (halfH - radius);
+        const bool crossesInterior = py > y0 + depth + 1 && py < y1 - depth - 1;
+        for (int x = left; x < right; ++x) {
+            if (crossesInterior && x == interiorLeft && interiorRight > interiorLeft) {
+                if (interiorRight >= right) break;
+                x = interiorRight;
+            }
+            const float px = (x + .5f) * inv;
+            const float cx = px - x0 - halfW, qx = std::abs(cx) - (halfW - radius);
+            const float vx = std::max(0.f, qx), vy = std::max(0.f, qy);
+            const float length = std::sqrt(vx * vx + vy * vy);
+            const float d = radius - length - std::min(std::max(qx, qy), 0.f);
+            if (d < -0.8f || d > depth + .5f) continue;
+            float nx = length > 0 ? vx / length : (qx > qy ? 1.f : 0.f);
+            float ny = length > 0 ? vy / length : (qx > qy ? 0.f : 1.f);
+            if (cx < 0) nx = -nx;
+            if (cy < 0) ny = -ny;
+            // The long straight sides pick up a gradual change in reflection
+            // too, like light from a nearby broad source rather than a spot.
+            const float lx = lightX - .52f * cx / box.Width, ly = lightY - .52f * cy / box.Height;
+            const float lightLength = std::max(.025f, std::sqrt(lx * lx + ly * ly));
+            const float toward = std::clamp((nx * lx + ny * ly) / lightLength, -1.f, 1.f);
+            const float facing = std::max(0.f, toward), away = std::max(0.f, -toward);
+            BYTE* pixel = pixels + (static_cast<size_t>(y) * w + x) * 4;
+            const float cover = std::clamp((d + .78f) * scale, 0.f, 1.f);
+            const float rim = reflectionBand(d - .44f, .9f + .25f * inv);
+            const float hollow = reflectionBand(d - depth * .36f, depth * .46f);
+            const float inner = reflectionBand(d - depth * (.52f + .14f * away), depth * .44f);
+            glaze(pixel, cover * (.04f + .20f * away) * hollow, RGB(14, 37, 49));
+            glaze(pixel, cover * (.045f + .18f * away * away) * inner, RGB(200, 241, 248));
+            glaze(pixel, cover * (.09f + .75f * facing * facing + .20f * away * away) * rim,
+                  RGB(250, 255, 255));
+            if (focused) glaze(pixel, cover * .90f * reflectionBand(d - .66f, 1.03f), t.accent);
+        }
     }
 }
 
-void drawRibbon(Graphics& g, RectF area, bool dark) {
-    if (area.Width < 24 || area.Height < 12) return;
-    // One supersampled, premultiplied tile per palette stays sharp at normal
-    // desktop scaling. Only bytes are cached so teardown needs no GDI+ token.
-    constexpr int W = 750, H = 342;
-    struct Tile {
-        std::array<BYTE, W * H * 4> data{};
-        bool ready = false;
-    };
-    static Tile tiles[2];
-    auto& tile = tiles[dark ? 1 : 0];
-    Bitmap image(W, H, W * 4, PixelFormat32bppPARGB, tile.data.data());
-    if (!tile.ready) {
-        Graphics art(&image);
-        art.SetPageUnit(UnitPixel);
-        art.SetSmoothingMode(SmoothingModeAntiAlias);
-        art.ScaleTransform(3.0f, 3.0f);
-        renderRibbon(art, dark);
-        art.Flush(FlushIntentionSync);
-        tile.ready = true;
+void shell(Graphics& g, float width, float height, const Theme& t) {
+    if (t.highContrast) {
+        g.Clear(color(t.panel));
+        return;
     }
-    auto saved = g.Save();
-    g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
-    g.SetPixelOffsetMode(PixelOffsetModeHalf);
-    g.DrawImage(&image, area, 0, 0, W, H, UnitPixel);
-    g.Restore(saved);
+    const RectF box(1, 1, width - 2, height - 2);
+    const COLORREF cool = t.dark ? RGB(14, 22, 29) : RGB(242, 249, 250);
+    const COLORREF neutral = t.dark ? RGB(18, 23, 28) : RGB(232, 241, 243);
+    const Color shade[] = {color(cool, t.backdrop ? (t.dark ? 164 : 147) : 255),
+                           color(cool, t.backdrop ? (t.dark ? 158 : 137) : 255),
+                           color(neutral, t.backdrop ? (t.dark ? 116 : 76) : 255)};
+    const REAL stops[] = {0, 0.29f, 1};
+    // On a layered HWND zero coverage outside the silhouette also defines
+    // its hit-testable shape. Retain those zeros when the window is resized.
+    g.Clear(t.backdrop ? Color(0, 0, 0, 0) : color(neutral));
+    if (box.Width < 2 || box.Height < 2) return;
+    GraphicsPath shape;
+    roundedPath(shape, box, 21);
+    LinearGradientBrush mist(PointF(0, 0), PointF(width, height * 0.07f), shade[0], shade[2]);
+    mist.SetInterpolationColors(shade, stops, 3);
+    mist.SetWrapMode(WrapModeTileFlipXY);
+    g.SetCompositingMode(CompositingModeSourceOver);
+    g.FillPath(&mist, &shape);
 }
 
-void card(Graphics& g, const RectF& rect, float radius, const Theme& t, bool composer, bool focused) {
-    if (rect.Width < 2 || rect.Height < 2) return;
+void card(Graphics& g, const RectF& box, float radius, const Theme& t, bool composer, bool focused) {
+    if (box.Width < 2 || box.Height < 2) return;
     GraphicsPath outline;
-    roundedPath(outline, rect, radius);
+    roundedPath(outline, box, radius);
     if (t.highContrast) {
         SolidBrush fill(color(t.panel));
         Pen line(color(focused ? t.accent : t.edge), focused ? 2.0f : 1.0f);
@@ -192,24 +178,17 @@ void card(Graphics& g, const RectF& rect, float radius, const Theme& t, bool com
         return;
     }
     GraphicsPath shadow;
-    RectF offset(rect.X, rect.Y + 1.6f, rect.Width, rect.Height);
-    roundedPath(shadow, offset, radius);
-    SolidBrush shade(t.dark ? Color(37, 0, 3, 15) : Color(22, 72, 82, 130));
-    g.FillPath(&shade, &shadow);
-    const COLORREF base = composer ? t.field : t.panel;
-    // Native child controls paint opaque backgrounds. Match the material's
-    // interior exactly and put translucency in its shadow and optical edges.
-    SolidBrush fill(color(base));
-    g.FillPath(&fill, &outline);
-    LinearGradientBrush edge(PointF(rect.X, rect.Y), PointF(rect.GetRight(), rect.GetBottom()),
-                             t.dark ? Color(114, 164, 187, 224) : Color(246, 255, 255, 255),
-                             t.dark ? Color(95, 88, 95, 131) : Color(207, 173, 183, 210));
-    Pen rim(&edge, 1.0f);
-    g.DrawPath(&rim, &outline);
-    if (focused) {
-        Pen focus(color(t.accent), 1.8f);
-        g.DrawPath(&focus, &outline);
-    }
+    roundedPath(shadow, RectF(box.X, box.Y + 1.3f, box.Width, box.Height), radius);
+    Pen contact(t.dark ? Color(69, 0, 5, 9) : Color(47, 22, 44, 50), 2.0f);
+    g.DrawPath(&contact, &shadow);
+    const COLORREF tint = composer ? t.field : t.panel;
+    const BYTE facingLight = composer ? 99 : 71;
+    const BYTE awayFromLight = composer ? 76 : 50;
+    LinearGradientBrush glass(PointF(box.X, box.Y), PointF(box.GetRight(), box.GetBottom()),
+                              color(tint, t.backdrop ? facingLight : 255),
+                              color(tint, t.backdrop ? awayFromLight : 255));
+    glass.SetWrapMode(WrapModeTileFlipXY);
+    g.FillPath(&glass, &outline);
 }
 
 void progressTrack(Graphics& g, RectF r, float value, const Theme& t) {
@@ -229,42 +208,32 @@ void progressTrack(Graphics& g, RectF r, float value, const Theme& t) {
 } // namespace
 
 void paint(BYTE* pixels, int width, int height, int dpi, const Theme& t, const Layout& layout,
-           bool inputFocused, void (*foreground)(Graphics&, void*), void* context) {
+           bool inputFocused, void (*foreground)(Graphics&, void*), void* context, Light light) {
     if (!pixels || width <= 0 || height <= 0) return;
     const float scale = std::max(1, dpi) / 96.0f;
     const float w = width / scale, h = height / scale;
-    Bitmap bitmap(width, height, width * 4, PixelFormat32bppPARGB, pixels);
-    Graphics g(&bitmap);
-    g.SetPageUnit(UnitPixel);
-    g.ScaleTransform(scale, scale);
-    g.SetSmoothingMode(SmoothingModeAntiAlias);
-    g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
-    g.SetCompositingMode(CompositingModeSourceCopy);
-    if (t.highContrast) {
-        g.Clear(color(t.panel));
-    } else {
-        const BYTE alpha = t.backdrop ? 207 : 255;
-        const Color top = t.dark ? Color(alpha, 31, 44, 69) : Color(alpha, 231, 241, 255);
-        const Color lower = t.dark ? Color(alpha, 37, 37, 60) : Color(alpha, 229, 226, 242);
-        LinearGradientBrush base(PointF(0, 0), PointF(w, h), top, lower);
-        base.SetWrapMode(WrapModeTileFlipXY);
-        g.FillRectangle(&base, 0.0f, 0.0f, w, h);
-    }
-    g.SetCompositingMode(CompositingModeSourceOver);
     const RectF list = logical(layout.listCard, scale);
-    if (!t.highContrast) {
-        float artHeight = std::clamp(list.Y - 54.0f, 34.0f, 98.0f);
-        float artWidth = std::min({w * 0.52f, artHeight * 2.30f, 249.0f});
-        drawRibbon(g, RectF(w - artWidth + 4.0f, list.Y - artHeight - 5.0f, artWidth, artHeight), t.dark);
-        GraphicsPath boundary;
-        roundedPath(boundary, RectF(0.5f, 0.5f, w - 1, h - 1), 15.0f);
-        Pen outline(t.dark ? Color(80, 143, 157, 193) : Color(170, 255, 255, 255), 1.0f);
-        g.DrawPath(&outline, &boundary);
+    const RectF composer = logical(layout.composer, scale);
+    {
+        Bitmap bitmap(width, height, width * 4, PixelFormat32bppPARGB, pixels);
+        Graphics g(&bitmap);
+        g.SetPageUnit(UnitPixel);
+        g.ScaleTransform(scale, scale);
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+        g.SetCompositingMode(CompositingModeSourceCopy);
+        shell(g, w, h, t);
+        g.SetCompositingMode(CompositingModeSourceOver);
+        card(g, list, 18, t, false, false);
+        card(g, composer, 20, t, true, inputFocused);
+        if (foreground) foreground(g, context);
+        g.Flush(FlushIntentionSync);
     }
-    card(g, list, 17, t, false, false);
-    card(g, logical(layout.composer, scale), 16, t, true, inputFocused);
-    if (foreground) foreground(g, context);
-    g.Flush(FlushIntentionSync);
+    if (!t.highContrast) {
+        lensEdges(pixels, width, height, RectF(1, 1, w - 2, h - 2), 21, scale, light, true, false, t);
+        lensEdges(pixels, width, height, list, 18, scale, light, false, false, t);
+        lensEdges(pixels, width, height, composer, 20, scale, light, false, inputFocused, t);
+    }
 }
 
 void paintProgress(BYTE* pixels, int width, int height, int stride, RECT track, const Theme& t,

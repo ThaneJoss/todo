@@ -8,6 +8,8 @@ class Graphics;
 
 namespace glass {
 struct Theme {
+    // Backdrop means the presenter composites the PARGB surface with content
+    // behind the window. It applies to both DWM and layered windows.
     bool dark, highContrast, backdrop;
     COLORREF ink, muted, accent, panel, field, selected, edge;
 };
@@ -18,10 +20,15 @@ struct Layout {
     RECT listCard, composer, inputBox, progress;
 };
 
+struct Light {
+    float x = 0.24f, y = 0.12f;
+};
+
 // The caller owns a top-down 32-bit DIB. Layout is in client pixels, and
 // foreground receives a graphics context working in 96-DPI logical units.
 void paint(BYTE* pixels, int width, int height, int dpi, const Theme& colors, const Layout& layout,
-           bool inputFocused, void (*foreground)(Gdiplus::Graphics&, void*) = nullptr, void* context = nullptr);
+           bool inputFocused, void (*foreground)(Gdiplus::Graphics&, void*) = nullptr, void* context = nullptr,
+           Light light = {});
 // Pixels start at the clipped subrectangle. Stride still belongs to the DIB.
 void paintProgress(BYTE* pixels, int width, int height, int stride, RECT track, const Theme& colors,
                    float progress);

@@ -3,11 +3,12 @@
 #endif
 #include "task_list_view.h"
 #include "task_store.h"
-#include <objidl.h>
-#include <gdiplus.h>
-#include <windowsx.h>
+#include "widget_surface.h"
 #include <algorithm>
 #include <cmath>
+#include <gdiplus.h>
+#include <objidl.h>
+#include <windowsx.h>
 
 namespace glass {
 namespace {
@@ -47,7 +48,7 @@ void tickStroke(Graphics& g, Pen& pen, float x, float y, float r, float t) {
 // Some GDI+ display drivers render stroked ellipses as hard-edged polygons.
 // Rasterize only the icon at 4x, then average its 16 samples per screen pixel.
 template <class Paint>
-void drawIcon(HDC dc, int x, int y, int width, int height, COLORREF background, std::vector<DWORD>& output,
+void drawIcon(Graphics& destination, int x, int y, int width, int height, std::vector<DWORD>& output,
               Paint paint) {
     if (width <= 0 || height <= 0) return;
     if (output.empty()) {
@@ -57,7 +58,7 @@ void drawIcon(HDC dc, int x, int y, int width, int height, COLORREF background, 
         {
             Bitmap bitmap(sw, sh, sw * 4, PixelFormat32bppPARGB, reinterpret_cast<BYTE*>(high.data()));
             Graphics g(&bitmap);
-            g.Clear(tone(background));
+            g.Clear(Color(0, 0, 0, 0));
             g.SetPageUnit(UnitPixel);
             g.SetSmoothingMode(SmoothingModeAntiAlias);
             g.ScaleTransform(samples, samples);
@@ -67,27 +68,30 @@ void drawIcon(HDC dc, int x, int y, int width, int height, COLORREF background, 
         output.resize(static_cast<size_t>(width) * height);
         for (int dy = 0; dy < height; ++dy) {
             for (int dx = 0; dx < width; ++dx) {
-                unsigned r = 0, green = 0, b = 0;
+                unsigned alpha = 0, r = 0, green = 0, b = 0;
                 for (int iy = 0; iy < samples; ++iy) {
                     const auto* row = high.data() + (dy * samples + iy) * sw + dx * samples;
                     for (int ix = 0; ix < samples; ++ix) {
+                        alpha += row[ix] >> 24;
                         r += (row[ix] >> 16) & 255;
                         green += (row[ix] >> 8) & 255;
                         b += row[ix] & 255;
                     }
                 }
-                output[dy * width + dx] =
-                    0xff000000u | (((r + 8) / 16) << 16) | (((green + 8) / 16) << 8) | ((b + 8) / 16);
+                output[dy * width + dx] = (((alpha + 8) / 16) << 24) | (((r + 8) / 16) << 16) |
+                                          (((green + 8) / 16) << 8) | ((b + 8) / 16);
             }
         }
     }
-    BITMAPINFO info{};
-    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = width;
-    info.bmiHeader.biHeight = -height;
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    SetDIBitsToDevice(dc, x, y, width, height, 0, 0, 0, height, output.data(), &info, DIB_RGB_COLORS);
+    Bitmap icon(width, height, width * 4, PixelFormat32bppPARGB, reinterpret_cast<BYTE*>(output.data()));
+    destination.DrawImage(&icon, x, y, width, height);
+}
+
+void configureText(StringFormat& format, bool centered) {
+    format.SetFormatFlags(StringFormatFlagsNoWrap);
+    format.SetAlignment(centered ? StringAlignmentCenter : StringAlignmentNear);
+    format.SetLineAlignment(StringAlignmentCenter);
+    format.SetTrimming(StringTrimmingEllipsisCharacter);
 }
 } // namespace
 
@@ -104,12 +108,13 @@ TaskListView::~TaskListView() {
     }
 }
 
-bool TaskListView::attach(HWND list, const std::vector<Task>& tasks) {
+bool TaskListView::attach(HWND list, const std::vector<Task>& tasks, WidgetSurface& surface) {
     if (list_ || !list ||
         !SetWindowSubclass(list, subclass, reinterpret_cast<UINT_PTR>(this), reinterpret_cast<DWORD_PTR>(this)))
         return false;
     list_ = list;
     tasks_ = &tasks;
+    surface_ = &surface;
     tip_ = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, 0,
                            0, 0, 0, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (tip_) {
@@ -269,12 +274,10 @@ void TaskListView::updateTip(POINT p) {
     TrackMouseEvent(&track);
 }
 
-void TaskListView::drawRow(HDC dc, int row, const RECT& bounds) {
+void TaskListView::drawRow(Graphics& g, const Font& font, int row, int width, int height) {
     if (row < 0 || row >= static_cast<int>(tasks_->size())) return;
     const Task& task = (*tasks_)[row];
-    RECT client{};
-    GetClientRect(list_, &client);
-    RECT r{client.left, bounds.top, client.right, bounds.bottom};
+    const RECT r{0, 0, width, height};
     const UINT state = ListView_GetItemState(list_, row, LVIS_SELECTED | LVIS_FOCUSED);
     const bool selected = (state & LVIS_SELECTED) != 0;
     const bool focus = (state & LVIS_FOCUSED) && GetFocus() == list_ &&
@@ -291,13 +294,8 @@ void TaskListView::drawRow(HDC dc, int row, const RECT& bounds) {
     const float scale = dpi_ / 96.f;
     const float radius = 9 * scale;
     {
-        Graphics g(dc);
-        g.SetSmoothingMode(SmoothingModeAntiAlias);
-        SolidBrush surface(tone(theme_.panel));
-        g.FillRectangle(&surface, Rect(static_cast<int>(r.left), static_cast<int>(r.top),
-                                       static_cast<int>(r.right - r.left), static_cast<int>(r.bottom - r.top)));
         if (selected) {
-            SolidBrush fill(tone(selection));
+            SolidBrush fill(tone(selection, theme_.highContrast ? 255 : (theme_.dark ? 142 : 116)));
             roundBox(g,
                      RectF(static_cast<float>(px(3)), static_cast<float>(r.top + px(2)),
                            static_cast<float>(r.right - px(6)), static_cast<float>(r.bottom - r.top - px(4))),
@@ -314,7 +312,7 @@ void TaskListView::drawRow(HDC dc, int row, const RECT& bounds) {
     const int key = (selected ? 1 : 0) + (pressed ? 2 : 0) + (amount == 1.f ? 4 : 0);
     std::vector<DWORD> animated;
     auto& pixels = (amount == 0.f || amount == 1.f) ? checkPixels_[key] : animated;
-    drawIcon(dc, px(24) - extent, (r.top + r.bottom) / 2 - extent, 2 * extent, 2 * extent, base, pixels,
+    drawIcon(g, px(24) - extent, (r.top + r.bottom) / 2 - extent, 2 * extent, 2 * extent, pixels,
              [&](Graphics& g) {
                  const float c = static_cast<float>(extent);
                  if (pressed) {
@@ -322,7 +320,7 @@ void TaskListView::drawRow(HDC dc, int row, const RECT& bounds) {
                      SolidBrush halo(tone(accent, 42));
                      g.FillEllipse(&halo, c - outer, c - outer, 2 * outer, 2 * outer);
                  }
-                 SolidBrush fill(blend(base, accent, amount));
+                 SolidBrush fill(tone(accent, static_cast<BYTE>(255.f * amount)));
                  Pen outline(blend(muted, accent, amount), scale * 1.45f);
                  g.FillEllipse(&fill, c - radius, c - radius, 2 * radius, 2 * radius);
                  g.DrawEllipse(&outline, c - radius, c - radius, 2 * radius, 2 * radius);
@@ -334,59 +332,43 @@ void TaskListView::drawRow(HDC dc, int row, const RECT& bounds) {
                  }
              });
 
-    RECT text{px(46), r.top, r.right - px(14), r.bottom};
-    RECT clip = text;
-    const int saved = SaveDC(dc);
-    IntersectClipRect(dc, clip.left, clip.top, clip.right, clip.bottom);
-    SelectObject(dc, font_ ? font_ : GetStockObject(DEFAULT_GUI_FONT));
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, blend(ink, muted, amount).ToCOLORREF());
-    DrawTextW(dc, task.title.data(), static_cast<int>(task.title.size()), &text,
-              DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+    const RectF text(static_cast<REAL>(px(46)), 0.f, static_cast<REAL>(std::max(0, width - px(60))),
+                     static_cast<REAL>(height));
+    const auto saved = g.Save();
+    g.SetClip(text, CombineModeIntersect);
+    StringFormat format(StringFormat::GenericTypographic());
+    configureText(format, false);
+    SolidBrush inkBrush(blend(ink, muted, amount));
+    g.DrawString(task.title.data(), static_cast<INT>(task.title.size()), &font, text, &format, &inkBrush);
     if (amount > 0 && !task.title.empty()) {
-        SIZE size{};
-        GetTextExtentPoint32W(dc, task.title.data(), static_cast<int>(task.title.size()), &size);
-        const int width = std::min<int>(size.cx, text.right - text.left);
-        const int y = (r.top + r.bottom) / 2;
-        const COLORREF stroke = blend(ink, muted, amount).ToCOLORREF();
-        SetDCPenColor(dc, stroke);
-        SelectObject(dc, GetStockObject(DC_PEN));
-        MoveToEx(dc, text.left, y, nullptr);
-        LineTo(dc, text.left + static_cast<int>(width * amount), y);
+        RectF measured;
+        g.MeasureString(task.title.data(), static_cast<INT>(task.title.size()), &font, PointF(), &format,
+                        &measured);
+        const float extent = std::min(text.Width, measured.Width) * amount;
+        Pen strike(blend(ink, muted, amount), std::max(1.f, scale * .8f));
+        g.DrawLine(&strike, text.X, height * .5f, text.X + extent, height * .5f);
     }
-    RestoreDC(dc, saved);
+    g.Restore(saved);
     if (focus) {
-        RECT frame{px(5), r.top + px(3), r.right - px(5), r.bottom - px(3)};
-        if (theme_.highContrast)
-            DrawFocusRect(dc, &frame);
-        else {
-            Graphics g(dc);
-            g.SetSmoothingMode(SmoothingModeAntiAlias);
-            Pen edge(tone(theme_.accent, 200), scale * 1.3f);
-            roundBox(g,
-                     RectF(static_cast<float>(frame.left), static_cast<float>(frame.top),
-                           static_cast<float>(frame.right - frame.left),
-                           static_cast<float>(frame.bottom - frame.top)),
-                     8 * scale, nullptr, &edge);
-        }
+        Pen edge(tone(theme_.highContrast ? ink : theme_.accent, theme_.highContrast ? 255 : 220),
+                 scale * 1.3f);
+        if (theme_.highContrast) edge.SetDashStyle(DashStyleDot);
+        roundBox(g,
+                 RectF(static_cast<float>(px(5)), static_cast<float>(px(3)),
+                       static_cast<float>(width - 2 * px(5)), static_cast<float>(height - 2 * px(3))),
+                 8 * scale, nullptr, &edge);
     }
 }
 
-void TaskListView::drawEmpty(HDC dc, RECT r) {
-    const float w = static_cast<float>(r.right), h = static_cast<float>(r.bottom);
+void TaskListView::drawEmpty(Graphics& g, const Font& font, int width, int height) {
+    const float w = static_cast<float>(width), h = static_cast<float>(height);
     const float s = dpi_ / 96.f;
     const bool withIcon = h >= 100 * s;
     const float cx = w * .5f, cy = h * .5f - (withIcon ? 15 * s : 0.f);
-    {
-        Graphics g(dc);
-        g.SetSmoothingMode(SmoothingModeAntiAlias);
-        SolidBrush bg(tone(theme_.panel));
-        g.FillRectangle(&bg, 0.f, 0.f, w, h);
-    }
     if (withIcon) {
         const int halfWidth = px(36) + 1, halfHeight = px(28) + 1;
-        drawIcon(dc, static_cast<int>(cx) - halfWidth, static_cast<int>(cy) - halfHeight, 2 * halfWidth,
-                 2 * halfHeight, theme_.panel, emptyPixels_, [&](Graphics& g) {
+        drawIcon(g, static_cast<int>(cx) - halfWidth, static_cast<int>(cy) - halfHeight, 2 * halfWidth,
+                 2 * halfHeight, emptyPixels_, [&](Graphics& g) {
                      g.TranslateTransform(static_cast<float>(halfWidth), static_cast<float>(halfHeight));
                      g.ScaleTransform(s, s);
                      SolidBrush wash(tone(theme_.accent, theme_.highContrast ? 0 : 14));
@@ -412,33 +394,35 @@ void TaskListView::drawEmpty(HDC dc, RECT r) {
                      g.DrawLine(&line, 3.f, 6.f, 9.f, 6.f);
                  });
     }
-    auto old = SelectObject(dc, font_ ? font_ : GetStockObject(DEFAULT_GUI_FONT));
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, theme_.muted);
-    if (withIcon) {
-        r.top = static_cast<int>(cy + 23 * s);
-        r.bottom = r.top + px(29);
-    }
-    DrawTextW(dc, L"暂无待办", -1, &r, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-    SelectObject(dc, old);
+    StringFormat format(StringFormat::GenericTypographic());
+    configureText(format, true);
+    SolidBrush label(tone(theme_.muted));
+    const RectF bounds(0.f, withIcon ? cy + 23 * s : 0.f, w, withIcon ? 29 * s : h);
+    g.DrawString(L"暂无待办", -1, &font, bounds, &format, &label);
 }
 
-void TaskListView::drawOpaque(HDC dc, const RECT& clip) {
-    RECT client{};
+void TaskListView::paint(HDC dc, const RECT& requested) {
+    RECT client{}, clip{};
     GetClientRect(list_, &client);
-    if (!dc || IsRectEmpty(&clip) || IsRectEmpty(&client)) return;
-    // Use an actual opaque source pixel: GDI's solid brushes leave the alpha
-    // byte unspecified on a window with DWM redirection-bitmap alpha enabled.
+    if (!dc || !surface_ || !IntersectRect(&clip, &client, &requested)) return;
+    // Transfer the same premultiplied glass pixels used by the parent instead of
+    // flattening the interior of the list into a separate opaque rectangle.
+    const auto sample = [&](HDC target, RECT area, POINT origin) {
+        if (surface_->sample(list_, target, area, origin)) return;
+        BITMAPINFO solid{};
+        solid.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        solid.bmiHeader.biWidth = solid.bmiHeader.biHeight = 1;
+        solid.bmiHeader.biPlanes = 1;
+        solid.bmiHeader.biBitCount = 32;
+        const DWORD pixel = tone(theme_.panel).GetValue();
+        StretchDIBits(target, origin.x, origin.y, area.right - area.left, area.bottom - area.top, 0, 0, 1, 1,
+                      &pixel, &solid, DIB_RGB_COLORS, SRCCOPY);
+    };
+    sample(dc, clip, {clip.left, clip.top});
     BITMAPINFO info{};
     info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = info.bmiHeader.biHeight = 1;
     info.bmiHeader.biPlanes = 1;
     info.bmiHeader.biBitCount = 32;
-    const DWORD panel = 0xff000000u | (GetRValue(theme_.panel) << 16) | (GetGValue(theme_.panel) << 8) |
-                        GetBValue(theme_.panel);
-    StretchDIBits(dc, clip.left, clip.top, clip.right - clip.left, clip.bottom - clip.top, 0, 0, 1, 1, &panel,
-                  &info, DIB_RGB_COLORS, SRCCOPY);
-
     const int count = ListView_GetItemCount(list_);
     int row = count ? std::max(0, ListView_GetTopIndex(list_)) : -1;
     RECT band{};
@@ -461,28 +445,32 @@ void TaskListView::drawOpaque(HDC dc, const RECT& clip) {
     HBITMAP dib = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
     if (mem && dib && bits) {
         auto previous = SelectObject(mem, dib);
-        const RECT local{0, 0, width, height};
+        Font font(dc, font_ ? font_ : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT)));
         while (band.top < clip.bottom) {
             if (band.bottom > clip.top) {
-                if (count)
-                    drawRow(mem, row, local);
-                else
-                    drawEmpty(mem, local);
+                const RECT source{clip.left, std::max(clip.top, band.top), clip.right,
+                                  std::min(clip.bottom, band.bottom)};
+                const POINT local{source.left, source.top - band.top};
+                sample(mem, source, local);
                 GdiFlush();
-                auto pixels = static_cast<DWORD*>(bits);
-                for (size_t i = 0; i < static_cast<size_t>(width) * height; ++i) pixels[i] |= 0xff000000u;
-                BitBlt(dc, 0, band.top, width, height, mem, 0, 0, SRCCOPY);
+                {
+                    Bitmap image(width, height, width * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(bits));
+                    Graphics renderer(&image);
+                    renderer.SetPageUnit(UnitPixel);
+                    renderer.SetSmoothingMode(SmoothingModeAntiAlias);
+                    renderer.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+                    if (count)
+                        drawRow(renderer, font, row, width, height);
+                    else
+                        drawEmpty(renderer, font, width, height);
+                    renderer.Flush(FlushIntentionSync);
+                }
+                BitBlt(dc, source.left, source.top, source.right - source.left, source.bottom - source.top, mem,
+                       local.x, local.y, SRCCOPY);
             }
             if (!count || ++row >= count || !ListView_GetItemRect(list_, row, &band, LVIR_BOUNDS)) break;
         }
         SelectObject(mem, previous);
-    } else if (!count) {
-        drawEmpty(dc, client);
-    } else {
-        while (band.top < clip.bottom) {
-            if (band.bottom > clip.top) drawRow(dc, row, band);
-            if (++row >= count || !ListView_GetItemRect(list_, row, &band, LVIR_BOUNDS)) break;
-        }
     }
     if (dib) DeleteObject(dib);
     if (mem) DeleteDC(mem);
@@ -493,14 +481,9 @@ bool TaskListView::onNotify(const NMHDR* notification, LRESULT& result) {
         return false;
     auto* cd = reinterpret_cast<const NMLVCUSTOMDRAW*>(notification);
     if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) {
-        result = CDRF_NOTIFYITEMDRAW;
-        return true;
-    }
-    if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
-        const int row = static_cast<int>(cd->nmcd.dwItemSpec);
-        RECT bounds = cd->nmcd.rc;
-        ListView_GetItemRect(list_, row, &bounds, LVIR_BOUNDS);
-        drawRow(cd->nmcd.hdc, row, bounds);
+        RECT r{};
+        GetClientRect(list_, &r);
+        paint(cd->nmcd.hdc, r);
         result = CDRF_SKIPDEFAULT;
         return true;
     }
@@ -511,29 +494,19 @@ LRESULT CALLBACK TaskListView::subclass(HWND wnd, UINT msg, WPARAM wp, LPARAM lp
     auto& self = *reinterpret_cast<TaskListView*>(data);
     switch (msg) {
     case WM_PAINT:
-        if (self.list_ && self.tasks_ && (self.theme_.backdrop || ListView_GetItemCount(wnd) == 0)) {
+        if (self.surface_) {
             PAINTSTRUCT ps{};
             HDC dc = BeginPaint(wnd, &ps);
-            if (self.theme_.backdrop)
-                self.drawOpaque(dc, ps.rcPaint);
-            else {
-                RECT r{};
-                GetClientRect(wnd, &r);
-                self.drawEmpty(dc, r);
-            }
+            self.paint(dc, ps.rcPaint);
             EndPaint(wnd, &ps);
             return 0;
         }
         break;
     case WM_PRINTCLIENT:
-        if (self.list_ && self.tasks_ && (self.theme_.backdrop || ListView_GetItemCount(wnd) == 0)) {
+        if (self.surface_) {
             RECT r{};
             GetClientRect(wnd, &r);
-            HDC dc = reinterpret_cast<HDC>(wp);
-            if (self.theme_.backdrop)
-                self.drawOpaque(dc, r);
-            else
-                self.drawEmpty(dc, r);
+            self.paint(reinterpret_cast<HDC>(wp), r);
             return 0;
         }
         break;

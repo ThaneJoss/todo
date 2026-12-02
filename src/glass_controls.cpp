@@ -6,6 +6,7 @@
 #include <commctrl.h>
 #include <gdiplus.h>
 #include <algorithm>
+#include <cstdlib>
 #include <memory>
 #include <new>
 #include <string>
@@ -38,6 +39,54 @@ struct Transition {
     bool moving(ULONGLONG now) const { return from != to && now - start < transitionMs; }
 };
 
+class RenderTile {
+public:
+    HDC dc{};
+    DWORD* pixels{};
+
+    RenderTile() = default;
+    RenderTile(const RenderTile&) = delete;
+    RenderTile& operator=(const RenderTile&) = delete;
+    ~RenderTile() { release(); }
+
+    bool ensure(HDC compatible, int w, int h) {
+        if (dc && size_.cx == w && size_.cy == h) return true;
+        release();
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = w;
+        info.bmiHeader.biHeight = -h;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        dc = CreateCompatibleDC(compatible);
+        bitmap_ = CreateDIBSection(compatible, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!dc || !bitmap_ || !bits) {
+            release();
+            return false;
+        }
+        previous_ = SelectObject(dc, bitmap_);
+        pixels = static_cast<DWORD*>(bits);
+        size_ = {w, h};
+        return true;
+    }
+
+private:
+    SIZE size_{};
+    HBITMAP bitmap_{};
+    HGDIOBJ previous_{};
+    void release() {
+        if (dc && previous_) SelectObject(dc, previous_);
+        if (bitmap_) DeleteObject(bitmap_);
+        if (dc) DeleteDC(dc);
+        previous_ = nullptr;
+        bitmap_ = nullptr;
+        pixels = nullptr;
+        dc = nullptr;
+    }
+};
+
 struct ButtonState {
     explicit ButtonState(ButtonKind value) : kind(value) {}
     ButtonKind kind;
@@ -45,6 +94,7 @@ struct ButtonState {
     SIZE clipped{};
     bool pointerInside = false, animate = false;
     Transition hover, press;
+    RenderTile buffer;
     std::unique_ptr<Font> labelFont;
 };
 
@@ -72,6 +122,17 @@ void clipButton(HWND hwnd, ButtonState& state) {
     }
 }
 
+void invalidateControl(HWND hwnd) {
+    InvalidateRect(hwnd, nullptr, FALSE);
+    RECT r{};
+    GetClientRect(hwnd, &r);
+    HWND parent = GetParent(hwnd);
+    if (parent) {
+        MapWindowPoints(hwnd, parent, reinterpret_cast<POINT*>(&r), 2);
+        InvalidateRect(parent, &r, FALSE);
+    }
+}
+
 void updateButton(HWND hwnd, ButtonState& state) {
     ULONGLONG now = GetTickCount64();
     bool enabled = IsWindowEnabled(hwnd) != FALSE;
@@ -79,7 +140,7 @@ void updateButton(HWND hwnd, ButtonState& state) {
     state.press.target(enabled && (SendMessageW(hwnd, BM_GETSTATE, 0, 0) & BST_PUSHED) ? 1.f : 0.f, now,
                        state.animate);
     if (state.hover.moving(now) || state.press.moving(now)) SetTimer(hwnd, animationTimer, 16, nullptr);
-    InvalidateRect(hwnd, nullptr, FALSE);
+    invalidateControl(hwnd);
 }
 
 LRESULT CALLBACK buttonProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) {
@@ -110,7 +171,7 @@ LRESULT CALLBACK buttonProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR 
         if (wp == animationTimer) {
             const auto now = GetTickCount64();
             if (!state.hover.moving(now) && !state.press.moving(now)) KillTimer(hwnd, animationTimer);
-            InvalidateRect(hwnd, nullptr, FALSE);
+            invalidateControl(hwnd);
             return 0;
         }
         break;
@@ -135,28 +196,95 @@ LRESULT CALLBACK buttonProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR 
     return DefSubclassProc(hwnd, msg, wp, lp);
 }
 
+enum class Matte { None, Black, White };
+
 struct EntryHint {
+    EntryHint(WidgetSurface& host, const wchar_t* value) : surface(host), text(value) {}
     WidgetSurface& surface;
     std::wstring text;
     bool composing = false;
+    Matte matte = Matte::None;
+    RenderTile surfaceTile, black, white;
+    std::unique_ptr<Font> font;
 };
 
-void paintEntryHint(HWND edit, HDC dc, const EntryHint& hint) {
-    const auto& colors = hint.surface.colors;
-    RECT bounds{};
-    GetClientRect(edit, &bounds);
-    int old = SaveDC(dc);
-    SetDCBrushColor(dc, colors.field);
-    FillRect(dc, &bounds, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-    SendMessageW(edit, EM_GETRECT, 0, reinterpret_cast<LPARAM>(&bounds));
-    // Leave clearance for the system caret at the insertion point.
-    bounds.left += std::max(1, MulDiv(2, hint.surface.dpi, 96));
+void compositeNativeInk(DWORD* background, const DWORD* black, const DWORD* white, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        const DWORD b = black[i], w = white[i];
+        // On white the unpainted fraction adds equal light to each RGB channel.
+        // ClearType samples channels separately, so use their strongest coverage.
+        const int pass =
+            std::clamp(std::min({int(GetBValue(w)) - GetBValue(b), int(GetGValue(w)) - GetGValue(b),
+                                 int(GetRValue(w)) - GetRValue(b)}),
+                       0, 255);
+        if (pass == 255) continue;
+        if (pass == 0) {
+            background[i] = b | 0xff000000u;
+            continue;
+        }
+        const DWORD bg = background[i];
+        const auto over = [pass](BYTE ink, BYTE underneath) {
+            return std::min(255, int(ink) + (int(underneath) * pass + 127) / 255);
+        };
+        const int a = 255 - pass + (int(bg >> 24) * pass + 127) / 255;
+        background[i] =
+            (DWORD(a) << 24) | RGB(over(GetRValue(b), GetRValue(bg)), over(GetGValue(b), GetGValue(bg)),
+                                   over(GetBValue(b), GetBValue(bg)));
+    }
+}
+
+void drawHint(HWND edit, EntryHint& hint, int w, int h) {
     auto font = reinterpret_cast<HFONT>(SendMessageW(edit, WM_GETFONT, 0, 0));
-    SelectObject(dc, font ? static_cast<HGDIOBJ>(font) : GetStockObject(DEFAULT_GUI_FONT));
-    SetTextColor(dc, colors.highContrast ? GetSysColor(COLOR_WINDOWTEXT) : colors.muted);
-    SetBkMode(dc, TRANSPARENT);
-    DrawTextW(dc, hint.text.c_str(), -1, &bounds, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
-    RestoreDC(dc, old);
+    if (!hint.font) {
+        auto previous = SelectObject(hint.surfaceTile.dc,
+                                     font ? static_cast<HGDIOBJ>(font) : GetStockObject(DEFAULT_GUI_FONT));
+        wchar_t name[LF_FACESIZE]{};
+        GetTextFaceW(hint.surfaceTile.dc, LF_FACESIZE, name);
+        LOGFONTW logical{};
+        GetObjectW(GetCurrentObject(hint.surfaceTile.dc, OBJ_FONT), sizeof(logical), &logical);
+        SelectObject(hint.surfaceTile.dc, previous);
+        FontFamily family(name), fallback(L"Noto Sans CJK SC");
+        auto* face = family.GetLastStatus() == Ok     ? &family
+                     : fallback.GetLastStatus() == Ok ? &fallback
+                                                      : FontFamily::GenericSansSerif();
+        hint.font = std::make_unique<Font>(face, float(std::max(1L, std::abs(logical.lfHeight))),
+                                           FontStyleRegular, UnitPixel);
+    }
+    RECT rect{};
+    SendMessageW(edit, EM_GETRECT, 0, reinterpret_cast<LPARAM>(&rect));
+    rect.left += std::max(1, MulDiv(2, hint.surface.dpi, 96));
+    Bitmap tile(w, h, w * 4, PixelFormat32bppPARGB, reinterpret_cast<BYTE*>(hint.surfaceTile.pixels));
+    Graphics g(&tile);
+    g.SetPageUnit(UnitPixel);
+    g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+    StringFormat format(StringFormat::GenericTypographic());
+    format.SetFormatFlags(StringFormatFlagsNoWrap);
+    format.SetLineAlignment(StringAlignmentCenter);
+    format.SetTrimming(StringTrimmingEllipsisCharacter);
+    SolidBrush ink(color(hint.surface.colors.muted));
+    g.DrawString(
+        hint.text.c_str(), -1, hint.font.get(),
+        RectF(float(rect.left), float(rect.top), float(rect.right - rect.left), float(rect.bottom - rect.top)),
+        &format, &ink);
+}
+
+void drawEntryCaret(HWND edit, EntryHint& hint, int w, int h) {
+    GUITHREADINFO gui{};
+    gui.cbSize = sizeof(gui);
+    if (!GetGUIThreadInfo(GetWindowThreadProcessId(edit, nullptr), &gui) || gui.hwndCaret != edit ||
+        gui.hwndFocus != edit)
+        return;
+    DWORD begin = 0, end = 0;
+    SendMessageW(edit, EM_GETSEL, reinterpret_cast<WPARAM>(&begin), reinterpret_cast<LPARAM>(&end));
+    if (begin != end) return;
+    RECT r = gui.rcCaret;
+    r.right = std::max(r.left + 1, r.right);
+    r.left = std::clamp<LONG>(r.left, 0, w);
+    r.right = std::clamp<LONG>(r.right, 0, w);
+    const auto ink = hint.surface.colors.ink;
+    const DWORD argb = 0xff000000u | RGB(GetBValue(ink), GetGValue(ink), GetRValue(ink));
+    for (int y = std::max(0L, r.top); y < std::min<LONG>(h, r.bottom); ++y)
+        std::fill(hint.surfaceTile.pixels + y * w + r.left, hint.surfaceTile.pixels + y * w + r.right, argb);
 }
 
 LRESULT CALLBACK entryProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) {
@@ -166,42 +294,50 @@ LRESULT CALLBACK entryProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR i
         RemoveWindowSubclass(hwnd, entryProc, id);
         delete &hint;
         return DefSubclassProc(hwnd, msg, wp, lp);
+    case WM_ERASEBKGND:
+        if (hint.matte == Matte::None) return 1;
+        break;
     case WM_PAINT:
     case WM_PRINTCLIENT:
-        if (!hint.composing && GetWindowTextLengthW(hwnd) == 0) {
-            if (wp) {
-                paintEntryHint(hwnd, reinterpret_cast<HDC>(wp), hint);
-            } else if (msg == WM_PAINT) {
-                PAINTSTRUCT paint{};
-                HDC dc = BeginPaint(hwnd, &paint);
-                paintEntryHint(hwnd, dc, hint);
-                EndPaint(hwnd, &paint);
-            }
+        if (hint.matte != Matte::None) break;
+        if (wp) {
+            if (paintEntry(hwnd, hint.surface, reinterpret_cast<HDC>(wp), false)) return 0;
+        } else if (msg == WM_PAINT) {
+            PAINTSTRUCT paint{};
+            HDC dc = BeginPaint(hwnd, &paint);
+            if (!paintEntry(hwnd, hint.surface, dc, false))
+                DefSubclassProc(hwnd, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc), PRF_CLIENT);
+            EndPaint(hwnd, &paint);
             return 0;
         }
         break;
+    case WM_SETFONT:
+        hint.font.reset();
+        break;
     case WM_IME_STARTCOMPOSITION:
     case WM_IME_ENDCOMPOSITION:
-    case WM_KILLFOCUS:
     case WM_SETFOCUS:
+    case WM_KILLFOCUS:
         hint.composing = msg == WM_IME_STARTCOMPOSITION;
-        InvalidateRect(hwnd, nullptr, TRUE);
-        break;
+        [[fallthrough]];
     case WM_CHAR:
     case WM_KEYDOWN:
     case WM_SETTEXT:
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONUP:
+    case WM_LBUTTONDBLCLK:
     case WM_IME_COMPOSITION:
     case WM_IME_CHAR:
     case EM_REPLACESEL:
+    case EM_SETSEL:
     case WM_PASTE:
     case WM_CLEAR:
     case WM_CUT:
     case WM_UNDO:
-    case EM_UNDO: {
-        const bool wasEmpty = GetWindowTextLengthW(hwnd) == 0;
+    case EM_UNDO:
+    case WM_MOUSEMOVE: {
         LRESULT result = DefSubclassProc(hwnd, msg, wp, lp);
-        if (IsWindow(hwnd) && wasEmpty != (GetWindowTextLengthW(hwnd) == 0))
-            InvalidateRect(hwnd, nullptr, TRUE);
+        if (IsWindow(hwnd) && (msg != WM_MOUSEMOVE || (wp & MK_LBUTTON))) invalidateControl(hwnd);
         return result;
     }
     }
@@ -238,9 +374,9 @@ void render(Graphics& g, int w, int h, float scale, const Theme& t, const Button
         ink = GetSysColor(disabled ? COLOR_GRAYTEXT : highlight ? COLOR_HIGHLIGHTTEXT : COLOR_BTNTEXT);
         edge = GetSysColor(COLOR_BTNTEXT);
     } else if (strong) {
-        const COLORREF base = t.dark ? RGB(78, 96, 181) : t.accent;
+        const COLORREF base = t.dark ? RGB(48, 89, 144) : mix(t.accent, RGB(42, 69, 127), .34f);
         top = mix(base, white, .06f + .10f * over);
-        bottom = mix(base, RGB(58, 44, 156), .32f + .27f * down);
+        bottom = mix(base, RGB(41, 56, 114), .32f + .27f * down);
         edge = mix(base, white, .15f);
         ink = white;
     } else {
@@ -262,12 +398,27 @@ void render(Graphics& g, int w, int h, float scale, const Theme& t, const Button
         GraphicsPath shape;
         constexpr float inset = 1.5f;
         pill(shape, inset, inset, width - 2.f * inset, height - 2.f * inset);
-        const bool opaque = strong || t.highContrast;
-        LinearGradientBrush fill(PointF(0.f, 0.f), PointF(0.f, height), color(top, opaque ? 255 : 223),
-                                 color(bottom, opaque ? 255 : 201));
+        const BYTE upperAlpha = t.highContrast ? 255 : strong ? 209 : BYTE(64 + 25 * over);
+        const BYTE lowerAlpha = t.highContrast ? 255 : strong ? 230 : BYTE(39 + 26 * over);
+        LinearGradientBrush fill(PointF(0.f, 0.f), PointF(0.f, height), color(top, upperAlpha),
+                                 color(bottom, lowerAlpha));
         g.FillPath(&fill, &shape);
-        Pen border(color(edge, t.highContrast ? 255 : 202), t.highContrast ? 1.5f : .95f);
-        g.DrawPath(&border, &shape);
+        if (t.highContrast) {
+            Pen border(color(edge), 1.5f);
+            g.DrawPath(&border, &shape);
+        } else {
+            LinearGradientBrush edgeLight(PointF(0.f, 0.f), PointF(width * .30f, height),
+                                          color(mix(edge, white, .85f), strong ? 177 : 217),
+                                          color(edge, strong ? 147 : 122));
+            Pen border(&edgeLight, 1.05f);
+            g.DrawPath(&border, &shape);
+            GraphicsPath lip;
+            pill(lip, inset + 1.1f, inset + 1.1f, width - 2.f * (inset + 1.1f), height - 2.f * (inset + 1.1f));
+            LinearGradientBrush reflection(PointF(0.f, 1.f), PointF(0.f, height - 2.f),
+                                           color(white, strong ? 98 : 68), color(white, 9));
+            Pen gleam(&reflection, .8f);
+            g.DrawPath(&gleam, &lip);
+        }
         if ((flags & ODS_FOCUS) && !(flags & ODS_NOFOCUSRECT) && height >= 13.f) {
             GraphicsPath focus;
             pill(focus, 3.f, 3.f, width - 6.f, height - 6.f);
@@ -362,6 +513,57 @@ bool attachEntryHint(HWND edit, WidgetSurface& surface, const wchar_t* hint) {
     return true;
 }
 
+HBRUSH entryColors(HWND edit, HDC dc, WidgetSurface& surface) {
+    DWORD_PTR data = 0;
+    Matte matte = Matte::None;
+    if (GetWindowSubclass(edit, entryProc, 1, &data)) matte = reinterpret_cast<EntryHint*>(data)->matte;
+    SetTextColor(dc, surface.colors.ink);
+    SetBkMode(dc, TRANSPARENT);
+    const COLORREF bg = matte == Matte::Black   ? RGB(0, 0, 0)
+                        : matte == Matte::White ? RGB(255, 255, 255)
+                                                : surface.colors.field;
+    SetBkColor(dc, bg);
+    SetDCBrushColor(dc, bg);
+    return static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+}
+
+bool paintEntry(HWND edit, WidgetSurface& surface, HDC destination, bool includeCaret) {
+    DWORD_PTR data = 0;
+    if (!GetWindowSubclass(edit, entryProc, 1, &data) || !destination) return false;
+    auto& state = *reinterpret_cast<EntryHint*>(data);
+    RECT source{}, parentBounds{};
+    GetClientRect(edit, &source);
+    const int w = source.right, h = source.bottom;
+    if (w <= 0 || h <= 0) return true;
+    if (state.matte != Matte::None || !state.surfaceTile.ensure(destination, w, h)) return false;
+    HWND parent = GetParent(edit);
+    MapWindowPoints(edit, parent, reinterpret_cast<POINT*>(&source), 2);
+    GetClientRect(parent, &parentBounds);
+    surface.blit(state.surfaceTile.dc, parentBounds.right, parentBounds.bottom, source, {0, 0});
+    GdiFlush();
+    if (!state.composing && GetWindowTextLengthW(edit) == 0) {
+        drawHint(edit, state, w, h);
+    } else {
+        if (!state.black.ensure(destination, w, h) || !state.white.ensure(destination, w, h)) return false;
+        // Print the same native layout twice. The selected range, scroll position and
+        // IME decoration all come from the real EDIT. Only their backgrounds differ.
+        RECT r{0, 0, w, h};
+        state.matte = Matte::Black;
+        FillRect(state.black.dc, &r, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+        SendMessageW(edit, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(state.black.dc), PRF_CLIENT);
+        state.matte = Matte::White;
+        FillRect(state.white.dc, &r, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+        SendMessageW(edit, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(state.white.dc), PRF_CLIENT);
+        state.matte = Matte::None;
+        GdiFlush();
+        compositeNativeInk(state.surfaceTile.pixels, state.black.pixels, state.white.pixels,
+                           size_t(w) * size_t(h));
+    }
+    if (includeCaret) drawEntryCaret(edit, state, w, h);
+    BitBlt(destination, 0, 0, w, h, state.surfaceTile.dc, 0, 0, SRCCOPY);
+    return true;
+}
+
 bool drawButton(const DRAWITEMSTRUCT& item, WidgetSurface& surface, bool animate) {
     if (item.CtlType != ODT_BUTTON) return false;
     auto* state = getState(item.hwndItem);
@@ -385,36 +587,22 @@ bool drawButton(const DRAWITEMSTRUCT& item, WidgetSurface& surface, bool animate
     RECT bounds{}, source = item.rcItem;
     GetClientRect(parent, &bounds);
     MapWindowPoints(item.hwndItem, parent, reinterpret_cast<POINT*>(&source), 2);
-    BITMAPINFO info{};
-    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = w;
-    info.bmiHeader.biHeight = -h;
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB;
-    void* pixels = nullptr;
-    HDC mem = CreateCompatibleDC(item.hDC);
-    HBITMAP bitmap = CreateDIBSection(item.hDC, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
     const float scale = std::max(1, surface.dpi) / 96.f;
-    if (mem && bitmap && pixels) {
-        auto prior = SelectObject(mem, bitmap);
-        surface.blit(mem, bounds.right, bounds.bottom, source, {0, 0});
+    if (state->buffer.ensure(item.hDC, w, h)) {
+        surface.blit(state->buffer.dc, bounds.right, bounds.bottom, source, {0, 0});
         GdiFlush();
         {
-            Bitmap tile(w, h, w * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(pixels));
+            Bitmap tile(w, h, w * 4, PixelFormat32bppPARGB, reinterpret_cast<BYTE*>(state->buffer.pixels));
             Graphics graphics(&tile);
             render(graphics, w, h, scale, surface.colors, *state, item.itemState);
         }
-        BitBlt(item.hDC, item.rcItem.left, item.rcItem.top, w, h, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, prior);
+        BitBlt(item.hDC, item.rcItem.left, item.rcItem.top, w, h, state->buffer.dc, 0, 0, SRCCOPY);
     } else {
         surface.blit(item.hDC, bounds.right, bounds.bottom, source, {item.rcItem.left, item.rcItem.top});
         Graphics graphics(item.hDC);
         graphics.TranslateTransform(static_cast<float>(item.rcItem.left), static_cast<float>(item.rcItem.top));
         render(graphics, w, h, scale, surface.colors, *state, item.itemState);
     }
-    if (bitmap) DeleteObject(bitmap);
-    if (mem) DeleteDC(mem);
     return true;
 }
 
