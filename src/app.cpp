@@ -183,19 +183,19 @@ struct Widget {
         GetClientRect(hwnd, &r);
         const int width = r.right, height = r.bottom;
         if (width <= 0 || height <= 0) return;
-        const bool small = height < px(390);
-        surface.compact = small;
-        rows.setCompact(small);
+        const bool compactLayout = height < px(390);
+        surface.compact = compactLayout;
+        rows.setCompact(compactLayout);
         surface.dpi = dpi;
         const int margin = px(16), left = px(23);
         auto move = [](HWND c, int x, int y, int w, int h) {
             MoveWindow(c, x, y, std::max(0, w), std::max(0, h), FALSE);
         };
-        const int toolY = px(small ? 12 : 16), toolH = px(34);
+        const int toolY = px(compactLayout ? 12 : 16), toolH = px(34);
         move(close, width - margin - toolH, toolY, toolH, toolH);
         move(mode, width - margin - toolH - px(8 + 107), toolY, px(107), toolH);
 
-        const int cardY = px(small ? 98 : 152), footerH = px(small ? 46 : 52);
+        const int cardY = px(compactLayout ? 98 : 152), footerH = px(compactLayout ? 46 : 52);
         RECT composer{margin, height - margin - footerH, width - margin, height - margin};
         RECT card{margin, cardY, width - margin, composer.top - px(10)};
         auto& l = surface.layout;
@@ -208,7 +208,7 @@ struct Widget {
         GetClientRect(list, &lr);
         ListView_SetColumnWidth(list, 0, std::max(1L, lr.right - 1));
 
-        const int actionSize = px(small ? 32 : 36);
+        const int actionSize = px(compactLayout ? 32 : 36);
         const int centerY = (composer.top + composer.bottom) / 2;
         move(add, composer.right - px(9) - actionSize, centerY - actionSize / 2, actionSize, actionSize);
         const int editHeight = px(24);
@@ -217,7 +217,7 @@ struct Widget {
         move(input, l.inputBox.left, l.inputBox.top, l.inputBox.right - l.inputBox.left, editHeight);
 
         int actionX = width - margin;
-        const int actionsY = px(small ? 61 : 102);
+        const int actionsY = px(compactLayout ? 61 : 102);
         if (ListView_GetSelectedCount(list) > 0) {
             actionX -= px(34);
             move(remove, actionX, actionsY, px(34), px(32));
@@ -228,11 +228,11 @@ struct Widget {
             move(undo, actionX, actionsY, px(59), px(32));
             actionX -= px(6);
         }
-        const int statusY = px(small ? 68 : 107);
+        const int statusY = px(compactLayout ? 68 : 107);
         surface.statusRect = {left, statusY, actionX - px(4), statusY + px(22)};
         move(status, left, statusY, surface.statusRect.right - left, px(22));
-        const int trackY = px(small ? 108 : 136);
-        l.progress = small ? RECT{} : RECT{left, trackY, left + px(86), trackY + px(4)};
+        const int trackY = px(compactLayout ? 108 : 136);
+        l.progress = compactLayout ? RECT{} : RECT{left, trackY, left + px(86), trackY + px(4)};
         if (!surface.colors.backdrop && !surface.colors.highContrast &&
             (width != clipWidth || height != clipHeight)) {
             clipWidth = width;
