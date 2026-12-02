@@ -105,8 +105,9 @@ jobs:
           sha256sum --check --strict SHA256SUMS.txt
           tag="build-$GITHUB_RUN_NUMBER"
           # A retry of an older push must not replace the current main download.
-          if [[ "$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)" != "$GITHUB_SHA" ]]; then
-            echo "A newer commit is on main; keeping its release."
+          main_head=$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)
+          if [[ "$main_head" != "$GITHUB_SHA" ]]; then
+            echo "Superseded by $main_head on main."
             exit 0
           fi
 
