@@ -1,0 +1,37 @@
+#pragma code_page(65001)
+#include <winver.h>
+#include "desktop_todo_version.h"
+
+LANGUAGE 0, 0
+
+1 ICON     "app.ico"
+1 24       "desktop_todo.manifest"
+
+LANGUAGE 0x04, 0x02
+
+1 VERSIONINFO
+ FILEVERSION DESKTOPTODO_VERSION_NUMBERS
+ PRODUCTVERSION DESKTOPTODO_VERSION_NUMBERS
+ FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+ FILEFLAGS 0
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404B0"
+        BEGIN
+            VALUE "FileDescription", "桌面待办 · Windows 桌面任务清单\0"
+            VALUE "FileVersion", DESKTOPTODO_VERSION_STRING
+            VALUE "InternalName", "DesktopTodo\0"
+            VALUE "OriginalFilename", "DesktopTodo.exe\0"
+            VALUE "ProductName", "桌面待办 DesktopTodo\0"
+            VALUE "ProductVersion", DESKTOPTODO_VERSION_STRING
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END
