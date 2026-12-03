@@ -28,12 +28,12 @@ configure_file(src/version.h.in generated/desktop_todo_version.h @ONLY)
 configure_file(src/app.manifest generated/desktop_todo.manifest @ONLY)
 
 add_executable(DesktopTodo WIN32
-    src/app.cpp src/app.rc src/accessibility_guids.cpp
+    src/app.cpp src/app.rc src/accessibility_guids.cpp src/desktop_wallpaper.cpp
     src/glass_canvas.cpp src/glass_controls.cpp src/task_list_view.cpp src/widget_surface.cpp src/layered_presenter.cpp)
 target_include_directories(DesktopTodo PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_compile_features(DesktopTodo PRIVATE cxx_std_17)
-target_compile_definitions(DesktopTodo PRIVATE UNICODE _UNICODE)
-target_link_libraries(DesktopTodo PRIVATE sqlite3 comctl32 user32 gdi32 gdiplus dwmapi advapi32 imm32 shell32 ole32 oleacc uuid)
+target_compile_definitions(DesktopTodo PRIVATE UNICODE _UNICODE WINVER=0x0A00 _WIN32_WINNT=0x0A00)
+target_link_libraries(DesktopTodo PRIVATE sqlite3 comctl32 user32 gdi32 gdiplus windowscodecs advapi32 imm32 shell32 ole32 oleacc oleaut32 uuid)
 set_property(SOURCE src/app.rc APPEND PROPERTY OBJECT_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/app.ico"
     "${CMAKE_CURRENT_BINARY_DIR}/generated/desktop_todo_version.h"
@@ -61,6 +61,17 @@ if(BUILD_TESTING)
             target_link_options(${test_target} PRIVATE -municode -static)
         endif()
     endforeach()
+    add_executable(desktop_todo_lens_optics tests/lens_optics.cpp src/glass_canvas.cpp)
+    target_include_directories(desktop_todo_lens_optics PRIVATE src)
+    target_compile_features(desktop_todo_lens_optics PRIVATE cxx_std_17)
+    target_compile_definitions(desktop_todo_lens_optics PRIVATE UNICODE _UNICODE)
+    target_link_libraries(desktop_todo_lens_optics PRIVATE gdiplus gdi32)
+    if(MSVC)
+        target_compile_options(desktop_todo_lens_optics PRIVATE /utf-8)
+    elseif(MINGW)
+        target_link_options(desktop_todo_lens_optics PRIVATE -static)
+    endif()
+    add_test(NAME lens_optics COMMAND desktop_todo_lens_optics)
     add_test(NAME ui_smoke COMMAND desktop_todo_ui_smoke $<TARGET_FILE:DesktopTodo>)
     add_test(NAME transparency COMMAND desktop_todo_transparency $<TARGET_FILE:DesktopTodo>)
     set_tests_properties(ui_smoke PROPERTIES TIMEOUT 60)

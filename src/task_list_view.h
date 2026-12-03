@@ -41,7 +41,7 @@ private:
     const std::vector<Task>* tasks_{};
     WidgetSurface* surface_{};
     Theme theme_{};
-    HFONT font_{};
+    HFONT font_{}, sourceFont_{};
     HIMAGELIST spacer_{}, previousImages_{};
     int dpi_ = 96, tipRow_ = -1;
     bool animate_ = false, ticking_ = false, compact_ = false;

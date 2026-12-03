@@ -21,6 +21,7 @@ public:
     ~WidgetSurface();
     void invalidate() { dirty_ = true; }
     bool setLight(float x, float y);
+    bool setBackdrop(glass::BackdropSampler sampler, POINT clientScreenOrigin);
     // This DC retains the cached top-down PARGB bitmap; borrow it only until
     // the next resize. Use a separate composition target for child controls.
     HDC prepare(HDC reference, int width, int height);
@@ -35,6 +36,8 @@ private:
     int width_ = 0, height_ = 0;
     bool dirty_ = true;
     glass::Light light_{};
+    glass::BackdropSampler backdrop_{};
+    POINT clientScreenOrigin_{};
     RECT progressBounds_{};
     std::vector<DWORD> progressBackground_;
     float paintedProgress_ = -1;

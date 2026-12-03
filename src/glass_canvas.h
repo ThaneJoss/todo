@@ -24,11 +24,18 @@ struct Light {
     float x = 0.24f, y = 0.12f;
 };
 
+struct BackdropSampler {
+    const void* context = nullptr;
+    // Physical virtual-screen coordinates at pixel centers. Return false
+    // wherever the provider cannot identify what is actually behind the widget.
+    bool (*sample)(const void* context, float screenX, float screenY, COLORREF& result) = nullptr;
+};
+
 // The caller owns a top-down 32-bit DIB. Layout is in client pixels, and
 // foreground receives a graphics context working in 96-DPI logical units.
 void paint(BYTE* pixels, int width, int height, int dpi, const Theme& colors, const Layout& layout,
            bool inputFocused, void (*foreground)(Gdiplus::Graphics&, void*) = nullptr, void* context = nullptr,
-           Light light = {});
+           Light light = {}, BackdropSampler backdrop = {}, POINT clientScreenOrigin = {});
 // Pixels start at the clipped subrectangle. Stride still belongs to the DIB.
 void paintProgress(BYTE* pixels, int width, int height, int stride, RECT track, const Theme& colors,
                    float progress);

@@ -6,6 +6,7 @@
 #include <cmath>
 
 #include "glass_canvas.h"
+#include "glass_text.h"
 
 namespace glass {
 using namespace Gdiplus;
@@ -84,15 +85,38 @@ void glaze(BYTE* pixel, float amount, COLORREF source) {
     pixel[3] = static_cast<BYTE>(a + (pixel[3] * rest + 127) / 255);
 }
 
+// Fill only part of the transmission behind the existing paint. Unfilled
+// coverage is still composed by Windows against the actual window stack.
+void refract(BYTE* pixel, const BackdropSampler& source, float screenX, float screenY, float nx, float ny,
+             float depthFraction, float bezelPixels, float cover) {
+    const float sinI = std::clamp(1.f - depthFraction, 0.f, .99f);
+    if (sinI < .08f) return;
+    constexpr float airToGlass = 1.f / 1.47f;
+    const float sinT = airToGlass * sinI;
+    const float cosI = std::sqrt(1.f - sinI * sinI);
+    const float cosT = std::sqrt(1.f - sinT * sinT);
+    const float offset = 1.45f * bezelPixels * (sinI * cosT - cosI * sinT) / (cosI * cosT + sinI * sinT);
+    const int a = static_cast<int>((255 - pixel[3]) * .92f * sinI * cover + .5f);
+    if (!a) return;
+    COLORREF sample{};
+    // An icon or an unknown surface can cover either end of the ray.
+    if (!source.sample(source.context, screenX, screenY, sample)) return;
+    if (!source.sample(source.context, screenX - nx * offset, screenY - ny * offset, sample)) return;
+    pixel[0] += static_cast<BYTE>((GetBValue(sample) * a + 127) / 255);
+    pixel[1] += static_cast<BYTE>((GetGValue(sample) * a + 127) / 255);
+    pixel[2] += static_cast<BYTE>((GetRValue(sample) * a + 127) / 255);
+    pixel[3] += static_cast<BYTE>(a);
+}
+
 // Light on the bevel changes with the normal and its position relative to
 // the cursor. Only a narrow perimeter needs shading; the center stays clear.
 void lensEdges(BYTE* pixels, int w, int h, RectF box, float radius, float scale, Light light, bool outer,
-               bool focused, const Theme& t) {
+               bool focused, const Theme& t, const BackdropSampler& source, POINT origin) {
     if (box.Width < 2 || box.Height < 2) return;
     radius = std::min({radius, box.Width / 2, box.Height / 2});
     const float halfW = box.Width / 2, halfH = box.Height / 2;
     const float inv = 1.f / scale;
-    const float depth = outer ? 5.2f : 3.9f;
+    const float depth = outer ? 7.5f : 5.7f;
     const float lightX = -.64f + .77f * (light.x - .24f);
     const float lightY = -.88f + .72f * (light.y - .12f);
     const float x0 = box.X, x1 = box.GetRight(), y0 = box.Y, y1 = box.GetBottom();
@@ -129,13 +153,16 @@ void lensEdges(BYTE* pixels, int w, int h, RectF box, float radius, float scale,
             const float facing = std::max(0.f, toward), away = std::max(0.f, -toward);
             BYTE* pixel = pixels + (static_cast<size_t>(y) * w + x) * 4;
             const float cover = std::clamp((d + .78f) * scale, 0.f, 1.f);
+            if (source.sample && t.backdrop && d >= 0.f && d < depth)
+                refract(pixel, source, origin.x + x + .5f, origin.y + y + .5f, nx, ny, d / depth, depth * scale,
+                        cover);
             const float rim = reflectionBand(d - .44f, .9f + .25f * inv);
-            const float hollow = reflectionBand(d - depth * .36f, depth * .46f);
-            const float inner = reflectionBand(d - depth * (.52f + .14f * away), depth * .44f);
-            glaze(pixel, cover * (.04f + .20f * away) * hollow, RGB(14, 37, 49));
-            glaze(pixel, cover * (.045f + .18f * away * away) * inner, RGB(200, 241, 248));
-            glaze(pixel, cover * (.09f + .75f * facing * facing + .20f * away * away) * rim,
-                  RGB(250, 255, 255));
+            const float hollow = reflectionBand(d - depth * .29f, depth * .31f);
+            const float inner = reflectionBand(d - depth * (.54f + .10f * away), depth * .33f);
+            const float specular = facing * facing * facing * facing, counter = away * away * away * away;
+            glaze(pixel, cover * (.12f + .28f * away) * hollow, RGB(8, 20, 25));
+            glaze(pixel, cover * (.025f + .30f * counter) * inner, RGB(232, 249, 254));
+            glaze(pixel, cover * (.11f + .84f * specular + .24f * counter) * rim, RGB(250, 255, 255));
             if (focused) glaze(pixel, cover * .90f * reflectionBand(d - .66f, 1.03f), t.accent);
         }
     }
@@ -149,9 +176,9 @@ void shell(Graphics& g, float width, float height, const Theme& t) {
     const RectF box(1, 1, width - 2, height - 2);
     const COLORREF cool = t.dark ? RGB(14, 22, 29) : RGB(242, 249, 250);
     const COLORREF neutral = t.dark ? RGB(18, 23, 28) : RGB(232, 241, 243);
-    const Color shade[] = {color(cool, t.backdrop ? (t.dark ? 164 : 147) : 255),
-                           color(cool, t.backdrop ? (t.dark ? 158 : 137) : 255),
-                           color(neutral, t.backdrop ? (t.dark ? 116 : 76) : 255)};
+    const Color shade[] = {color(cool, t.backdrop ? (t.dark ? 94 : 72) : 255),
+                           color(cool, t.backdrop ? (t.dark ? 87 : 64) : 255),
+                           color(neutral, t.backdrop ? (t.dark ? 49 : 27) : 255)};
     const REAL stops[] = {0, 0.29f, 1};
     // On a layered HWND zero coverage outside the silhouette also defines
     // its hit-testable shape. Retain those zeros when the window is resized.
@@ -182,8 +209,8 @@ void card(Graphics& g, const RectF& box, float radius, const Theme& t, bool comp
     Pen contact(t.dark ? Color(69, 0, 5, 9) : Color(47, 22, 44, 50), 2.0f);
     g.DrawPath(&contact, &shadow);
     const COLORREF tint = composer ? t.field : t.panel;
-    const BYTE facingLight = composer ? 99 : 71;
-    const BYTE awayFromLight = composer ? 76 : 50;
+    const BYTE facingLight = composer ? 64 : 39;
+    const BYTE awayFromLight = composer ? 50 : 25;
     LinearGradientBrush glass(PointF(box.X, box.Y), PointF(box.GetRight(), box.GetBottom()),
                               color(tint, t.backdrop ? facingLight : 255),
                               color(tint, t.backdrop ? awayFromLight : 255));
@@ -207,8 +234,48 @@ void progressTrack(Graphics& g, RectF r, float value, const Theme& t) {
 }
 } // namespace
 
+void drawLegibleText(Graphics& g, const wchar_t* text, int length, const Font& font, const RectF& bounds,
+                     const StringFormat& format, COLORREF ink, const Theme& t, float dip) {
+    if (!text || !*text || length == 0 || bounds.Width <= 0 || bounds.Height <= 0) return;
+    if (t.backdrop && !t.highContrast) {
+        // A small feathered backing follows the measured text, not the width
+        // of its row. This preserves the clear glass between and after labels.
+        const int tone = (54 * GetRValue(ink) + 183 * GetGValue(ink) + 19 * GetBValue(ink)) / 256;
+        const bool darkInkOnLight = !t.dark && tone < 135;
+        const COLORREF backing = tone < 135 ? RGB(253, 255, 255) : RGB(5, 14, 21);
+        RectF measured;
+        if (g.MeasureString(text, length, &font, bounds, &format, &measured) == Ok &&
+            measured.Intersect(bounds)) {
+            measured.Inflate(6.5f * dip, 2.5f * dip);
+            GraphicsPath path;
+            roundedPath(path, measured, measured.Height / 2.f);
+            PathGradientBrush film(&path);
+            const BYTE filmAlpha = darkInkOnLight ? 158 : (tone < 135 ? 103 : 119);
+            film.SetCenterColor(color(backing, filmAlpha));
+            Color outside = color(backing, 0);
+            INT count = 1;
+            film.SetSurroundColors(&outside, &count);
+            film.SetFocusScales(std::clamp(1.f - 19.f * dip / measured.Width, 0.f, .93f), .23f);
+            g.FillPath(&film, &path);
+        }
+        // Keep the foreground itself hinted by DrawString. The opposing
+        // subpixel keyline preserves individual strokes over twigs and glare.
+        SolidBrush halo(color(backing, darkInkOnLight ? 150 : 110));
+        const float spread = (darkInkOnLight ? 1.25f : .85f) * dip;
+        const PointF directions[] = {{-spread, 0}, {spread, 0}, {0, -spread}, {0, spread}};
+        for (const auto& offset : directions) {
+            RectF shadow = bounds;
+            shadow.Offset(offset.X, offset.Y);
+            g.DrawString(text, length, &font, shadow, &format, &halo);
+        }
+    }
+    SolidBrush foreground(color(ink));
+    g.DrawString(text, length, &font, bounds, &format, &foreground);
+}
+
 void paint(BYTE* pixels, int width, int height, int dpi, const Theme& t, const Layout& layout,
-           bool inputFocused, void (*foreground)(Graphics&, void*), void* context, Light light) {
+           bool inputFocused, void (*foreground)(Graphics&, void*), void* context, Light light,
+           BackdropSampler source, POINT origin) {
     if (!pixels || width <= 0 || height <= 0) return;
     const float scale = std::max(1, dpi) / 96.0f;
     const float w = width / scale, h = height / scale;
@@ -230,9 +297,10 @@ void paint(BYTE* pixels, int width, int height, int dpi, const Theme& t, const L
         g.Flush(FlushIntentionSync);
     }
     if (!t.highContrast) {
-        lensEdges(pixels, width, height, RectF(1, 1, w - 2, h - 2), 21, scale, light, true, false, t);
-        lensEdges(pixels, width, height, list, 18, scale, light, false, false, t);
-        lensEdges(pixels, width, height, composer, 20, scale, light, false, inputFocused, t);
+        lensEdges(pixels, width, height, RectF(1, 1, w - 2, h - 2), 21, scale, light, true, false, t, source,
+                  origin);
+        lensEdges(pixels, width, height, list, 18, scale, light, false, false, t, source, origin);
+        lensEdges(pixels, width, height, composer, 20, scale, light, false, inputFocused, t, source, origin);
     }
 }
 

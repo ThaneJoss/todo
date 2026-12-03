@@ -1,5 +1,7 @@
 #define NOMINMAX
 #include "glass_controls.h"
+#include "glass_text.h"
+#include <vector>
 #include "widget_surface.h"
 
 #include <objidl.h>
@@ -206,17 +208,52 @@ struct EntryHint {
     Matte matte = Matte::None;
     RenderTile surfaceTile, black, white;
     std::unique_ptr<Font> font;
+    std::vector<BYTE> coverage;
 };
 
-void compositeNativeInk(DWORD* background, const DWORD* black, const DWORD* white, size_t count) {
+void compositeNativeInk(EntryHint& state, int width, int height) {
+    auto* background = state.surfaceTile.pixels;
+    auto* black = state.black.pixels;
+    auto* white = state.white.pixels;
+    const size_t count = size_t(width) * height;
+    state.coverage.resize(count);
     for (size_t i = 0; i < count; ++i) {
         const DWORD b = black[i], w = white[i];
-        // On white the unpainted fraction adds equal light to each RGB channel.
-        // ClearType samples channels separately, so use their strongest coverage.
-        const int pass =
-            std::clamp(std::min({int(GetBValue(w)) - GetBValue(b), int(GetGValue(w)) - GetGValue(b),
-                                 int(GetRValue(w)) - GetRValue(b)}),
-                       0, 255);
+        // ClearType samples each channel independently. The strongest coverage
+        // keeps the native selection, IME decorations and glyph interiors intact.
+        int pass = std::min({int(GetBValue(w)) - GetBValue(b), int(GetGValue(w)) - GetGValue(b),
+                             int(GetRValue(w)) - GetRValue(b)});
+        state.coverage[i] = static_cast<BYTE>(255 - std::clamp(pass, 0, 255));
+    }
+    const auto& colors = state.surface.colors;
+    if (colors.backdrop && !colors.highContrast) {
+        const int radius = std::clamp(MulDiv(1, state.surface.dpi, 96), 1, 3);
+        const int backing = colors.dark ? 7 : 255;
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                const size_t i = size_t(y) * width + x;
+                if (state.coverage[i] == 255) continue;
+                BYTE edge = state.coverage[i];
+                for (int d = 1; d <= radius; ++d) {
+                    if (x >= d) edge = std::max(edge, state.coverage[i - d]);
+                    if (x + d < width) edge = std::max(edge, state.coverage[i + d]);
+                    if (y >= d) edge = std::max(edge, state.coverage[i - d * width]);
+                    if (y + d < height) edge = std::max(edge, state.coverage[i + d * width]);
+                }
+                if (!edge) continue;
+                const int opacity = edge * 160 / 255;
+                const auto tint = [=](int component) {
+                    return (component * (255 - opacity) + backing * opacity + 127) / 255;
+                };
+                const DWORD bg = background[i];
+                const DWORD alpha = opacity + ((bg >> 24) * (255 - opacity) + 127) / 255;
+                background[i] = (alpha << 24) | RGB(tint(GetRValue(bg)), tint(GetGValue(bg)), tint(GetBValue(bg)));
+            }
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const DWORD b = black[i];
+        const int pass = 255 - state.coverage[i];
         if (pass == 255) continue;
         if (pass == 0) {
             background[i] = b | 0xff000000u;
@@ -261,11 +298,10 @@ void drawHint(HWND edit, EntryHint& hint, int w, int h) {
     format.SetFormatFlags(StringFormatFlagsNoWrap);
     format.SetLineAlignment(StringAlignmentCenter);
     format.SetTrimming(StringTrimmingEllipsisCharacter);
-    SolidBrush ink(color(hint.surface.colors.muted));
-    g.DrawString(
-        hint.text.c_str(), -1, hint.font.get(),
+    drawLegibleText(
+        g, hint.text.c_str(), -1, *hint.font,
         RectF(float(rect.left), float(rect.top), float(rect.right - rect.left), float(rect.bottom - rect.top)),
-        &format, &ink);
+        format, hint.surface.colors.muted, hint.surface.colors, hint.surface.dpi / 96.f);
 }
 
 void drawEntryCaret(HWND edit, EntryHint& hint, int w, int h) {
@@ -398,8 +434,8 @@ void render(Graphics& g, int w, int h, float scale, const Theme& t, const Button
         GraphicsPath shape;
         constexpr float inset = 1.5f;
         pill(shape, inset, inset, width - 2.f * inset, height - 2.f * inset);
-        const BYTE upperAlpha = t.highContrast ? 255 : strong ? 209 : BYTE(64 + 25 * over);
-        const BYTE lowerAlpha = t.highContrast ? 255 : strong ? 230 : BYTE(39 + 26 * over);
+        const BYTE upperAlpha = t.highContrast ? 255 : strong ? 209 : 62;
+        const BYTE lowerAlpha = t.highContrast ? 255 : strong ? 230 : 40;
         LinearGradientBrush fill(PointF(0.f, 0.f), PointF(0.f, height), color(top, upperAlpha),
                                  color(bottom, lowerAlpha));
         g.FillPath(&fill, &shape);
@@ -471,10 +507,9 @@ void render(Graphics& g, int w, int h, float scale, const Theme& t, const Button
         format.SetFormatFlags(StringFormatFlagsNoWrap);
         format.SetAlignment(StringAlignmentCenter);
         format.SetLineAlignment(StringAlignmentCenter);
-        SolidBrush text(color(ink));
         g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
-        g.DrawString(label, -1, s.labelFont.get(), RectF(left, down * .7f, right - left, height), &format,
-                     &text);
+        drawLegibleText(g, label, -1, *s.labelFont, RectF(left, down * .7f, right - left, height),
+                        format, ink, t);
     }
 }
 } // namespace
@@ -493,7 +528,7 @@ bool attachButton(HWND button, ButtonKind kind) {
         const auto* family = yahei.GetLastStatus() == Ok  ? &yahei
                              : noto.GetLastStatus() == Ok ? &noto
                                                           : FontFamily::GenericSansSerif();
-        state->labelFont = std::make_unique<Font>(family, 13.f, FontStyleRegular, UnitPixel);
+        state->labelFont = std::make_unique<Font>(family, 13.5f, FontStyleBold, UnitPixel);
     }
     clipButton(button, *state);
     if (kind == ButtonKind::Mode) setModeLabel(button, 0);
@@ -556,8 +591,7 @@ bool paintEntry(HWND edit, WidgetSurface& surface, HDC destination, bool include
         SendMessageW(edit, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(state.white.dc), PRF_CLIENT);
         state.matte = Matte::None;
         GdiFlush();
-        compositeNativeInk(state.surfaceTile.pixels, state.black.pixels, state.white.pixels,
-                           size_t(w) * size_t(h));
+        compositeNativeInk(state, w, h);
     }
     if (includeCaret) drawEntryCaret(edit, state, w, h);
     BitBlt(destination, 0, 0, w, h, state.surfaceTile.dc, 0, 0, SRCCOPY);

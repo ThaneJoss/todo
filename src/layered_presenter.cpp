@@ -60,10 +60,6 @@ bool printControl(HWND root, HWND control, HWND input, HWND list, HDC dc, Widget
     return painted;
 }
 
-Color tint(COLORREF color, BYTE alpha) {
-    return Color(alpha, GetRValue(color), GetGValue(color), GetBValue(color));
-}
-
 void paintScrollBar(HWND root, HWND list, bool vertical, Bitmap& frame, const WidgetSurface& surface) {
     const LONG_PTR style = GetWindowLongPtrW(list, GWL_STYLE);
     if (!(style & (vertical ? WS_VSCROLL : WS_HSCROLL))) return;
@@ -82,15 +78,16 @@ void paintScrollBar(HWND root, HWND list, bool vertical, Bitmap& frame, const Wi
     const int length = vertical ? bounds.bottom - bounds.top : bounds.right - bounds.left;
     const int width = vertical ? bounds.right - bounds.left : bounds.bottom - bounds.top;
     if (width <= 0 || length < 3) return;
-    const int arrow = std::clamp(bar.dxyLineButton, 0, length / 2);
-    const int track = length - 2 * arrow;
     const auto range = static_cast<long long>(info.nMax) - info.nMin + 1;
-    if (track <= 0 || range <= std::max(1u, info.nPage)) return;
+    if (range <= std::max(1u, info.nPage)) return;
 
     int first = bar.xyThumbTop, last = bar.xyThumbBottom;
-    // Use the positions supplied by the native scrollbar (including thumb
-    // tracking). Some themes omit them but still publish range and page.
-    if (first < arrow || last > length - arrow || last <= first) {
+    // The native thumb bounds already account for arrow buttons and tracking.
+    // Only infer a thumb from the range when the theme omits usable bounds.
+    if (first < 0 || last > length || last <= first) {
+        const int arrow = std::clamp(bar.dxyLineButton, 0, length / 2);
+        const int track = length - 2 * arrow;
+        if (track <= 0) return;
         const int span = std::clamp(static_cast<int>(track * static_cast<long long>(info.nPage) / range),
                                     std::min(width / 2 + 1, track), track);
         const int position = bar.rgstate[3] & STATE_SYSTEM_PRESSED ? info.nTrackPos : info.nPos;
@@ -103,36 +100,17 @@ void paintScrollBar(HWND root, HWND list, bool vertical, Bitmap& frame, const Wi
     Graphics g(&frame);
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetClip(Rect(bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top));
-    // Draw in scrollbar-local coordinates: x runs across it, y along it.
-    auto point = [&](float x, float y) -> PointF {
-        return vertical ? PointF(bounds.left + x, bounds.top + y) : PointF(bounds.left + y, bounds.top + x);
-    };
-    auto segment = [&](Pen& pen, float x1, float y1, float x2, float y2) {
-        g.DrawLine(&pen, point(x1, y1), point(x2, y2));
-    };
-    const float scale = surface.dpi / 96.f;
-    const float center = width * .5f;
-    const bool active = (bar.rgstate[3] & (STATE_SYSTEM_PRESSED | STATE_SYSTEM_HOTTRACKED)) != 0;
-    Pen rail(tint(surface.colors.edge, 120), std::min(width * .5f, 2.f * scale));
-    rail.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
-    segment(rail, center, arrow + .5f, center, length - arrow - .5f);
-    const float weight = std::min({width * .55f, (last - first) * .9f, 5.f * scale});
-    Pen thumb(tint(active ? surface.colors.accent : surface.colors.muted, active ? 245 : 197), weight);
+    // Keep the native scrollbar's full hit area. The reference visual is just a
+    // slim graphite thumb; focus and topmost/desktop mode do not restyle it.
+    const float thickness = std::min({width * .55f, (last - first) * .9f, 4.f * surface.dpi / 96.f});
+    const float cross = width * .5f;
+    const float start = first + thickness * .5f, end = last - thickness * .5f;
+    Pen thumb(surface.colors.dark ? Color(214, 162, 167, 172) : Color(217, 60, 65, 70), thickness);
     thumb.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
-    segment(thumb, center, first + weight / 2, center, last - weight / 2);
-    if (arrow > 0) {
-        const float arm = std::min({2.5f * scale, width * .23f, arrow * .23f});
-        for (int i = 0; i < 2; ++i) {
-            const int part = i == 0 ? 1 : 5;
-            const float direction = i == 0 ? -1.f : 1.f;
-            const float y = i == 0 ? arrow * .5f : length - arrow * .5f;
-            Pen pen(tint(surface.colors.muted, bar.rgstate[part] & STATE_SYSTEM_UNAVAILABLE ? 85 : 194),
-                    std::max(1.f, scale));
-            pen.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
-            segment(pen, center - arm, y - direction * arm / 2, center, y + direction * arm / 2);
-            segment(pen, center, y + direction * arm / 2, center + arm, y - direction * arm / 2);
-        }
-    }
+    if (vertical)
+        g.DrawLine(&thumb, bounds.left + cross, bounds.top + start, bounds.left + cross, bounds.top + end);
+    else
+        g.DrawLine(&thumb, bounds.left + start, bounds.top + cross, bounds.left + end, bounds.top + cross);
     g.Flush(FlushIntentionSync);
 }
 } // namespace

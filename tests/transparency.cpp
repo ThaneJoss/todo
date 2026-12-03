@@ -66,11 +66,11 @@ bool envIs(const wchar_t *name, const wchar_t *expected) {
 
 struct Fixture {
     HWND window;
-    Fixture(int type, int x, int y, int width, int height, bool alpha = false) {
-        window =
-            CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | (alpha ? WS_EX_LAYERED : 0), fixtureClass,
-                            L"DesktopTodo test fixture", WS_POPUP, x, y, width, height, nullptr, nullptr,
-                            GetModuleHandleW(nullptr), reinterpret_cast<void *>(INT_PTR(type)));
+    Fixture(int type, int x, int y, int width, int height, bool alpha = false, bool canActivate = false) {
+        window = CreateWindowExW(
+            WS_EX_TOOLWINDOW | (canActivate ? 0 : WS_EX_NOACTIVATE) | (alpha ? WS_EX_LAYERED : 0), fixtureClass,
+            L"DesktopTodo test fixture", WS_POPUP, x, y, width, height, nullptr, nullptr,
+            GetModuleHandleW(nullptr), reinterpret_cast<void *>(INT_PTR(type)));
         require(window != nullptr, "could not create background fixture");
         if (alpha)
             require(SetLayeredWindowAttributes(window, 0, 128, LWA_ALPHA) != FALSE,
@@ -158,6 +158,205 @@ RECT fraction(RECT r, double l, double t, double right, double bottom) {
     return {r.left + LONG(w * l), r.top + LONG(h * t), r.left + LONG(w * right), r.top + LONG(h * bottom)};
 }
 
+DWORD primaryButton(bool down) {
+    if (GetSystemMetrics(SM_SWAPBUTTON)) return down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
+    return down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+}
+
+void clickOwnedWindow(HWND root, POINT point) {
+    require(GetAncestor(WindowFromPoint(point), GA_ROOT) == root, "focus click would miss its target");
+    require(SetCursorPos(point.x, point.y) != 0, "could not place pointer for focus click");
+    INPUT events[2]{};
+    for (auto &event : events)
+        event.type = INPUT_MOUSE;
+    events[0].mi.dwFlags = primaryButton(true);
+    events[1].mi.dwFlags = primaryButton(false);
+    require(SendInput(2, events, sizeof(INPUT)) == 2, "could not click the test window");
+}
+
+void checkActivation(HWND widget, HWND other, HWND list, POINT origin, RECT edit, RECT rows,
+                     const fs::path &output) {
+    constexpr int left = 64, top = 44;
+    RECT peer{};
+    GetWindowRect(other, &peer);
+    const POINT peerClick{(peer.left + peer.right) / 2, (peer.top + peer.bottom) / 2};
+    const POINT listClick{origin.x + (rows.left + rows.right) / 2, origin.y + rows.bottom - 12};
+    const POINT parked{origin.x + 40, origin.y + 20};
+    const Region regions[] = {{"empty header", {left + 162, top + 68, left + 238, top + 98}},
+                              {"empty list", fraction(rows, .22, .71, .77, .83)},
+                              {"entry material", fraction(edit, .55, .24, .86, .75)}};
+    // Keep the EDIT unfocused, with no selected row, across both foreground states.
+    clickOwnedWindow(widget, listClick);
+    pump(100);
+    const auto selection = send(list, LVM_GETNEXTITEM, static_cast<WPARAM>(-1), LVNI_SELECTED);
+    std::vector<Shot> history;
+    for (int i = 0; i < 4; ++i) {
+        const bool active = i % 2 == 0;
+        const HWND target = active ? widget : other;
+        const POINT point = active ? listClick : peerClick;
+        if (GetForegroundWindow() != target) {
+            clickOwnedWindow(target, point);
+            const auto deadline = GetTickCount64() + 2500;
+            while (GetForegroundWindow() != target && GetTickCount64() < deadline)
+                pump(20);
+        }
+        require(GetForegroundWindow() == target, "foreground did not reach the intended test window");
+        require(SetCursorPos(parked.x, parked.y) != 0, "cannot park pointer outside widget");
+        pump(350);
+        GUITHREADINFO inputState{sizeof(inputState)};
+        require(GetGUIThreadInfo(GetWindowThreadProcessId(widget, nullptr), &inputState) &&
+                    inputState.hwndFocus != control(widget, 101),
+                "text entry unexpectedly acquired focus");
+        require(send(list, LVM_GETNEXTITEM, static_cast<WPARAM>(-1), LVNI_SELECTED) == selection,
+                "the selected task changed during activation");
+        for (const auto &r : regions) {
+            const POINT p{origin.x + (r.rect.left + r.rect.right) / 2,
+                          origin.y + (r.rect.top + r.rect.bottom) / 2};
+            require(GetAncestor(WindowFromPoint(p), GA_ROOT) == widget,
+                    "another window covered the sampled material");
+        }
+        history.emplace_back(origin);
+        if (!output.empty()) history.back().save(output / (L"focus-" + std::to_wstring(i) + L".bmp"));
+    }
+    for (const auto &region : regions) {
+        size_t changed = 0;
+        for (int y = region.rect.top; y < region.rect.bottom; ++y)
+            for (int x = region.rect.left; x < region.rect.right; ++x) {
+                const size_t offset = y * fixtureWidth + x;
+                const DWORD first = history.front().data[offset];
+                for (size_t i = 1; i < history.size(); ++i) {
+                    if ((first ^ history[i].data[offset]) & 0x00ffffffu) {
+                        ++changed;
+                        break;
+                    }
+                }
+            }
+        std::cout << "Activation " << region.name << ": " << changed << " changed RGB pixels" << std::endl;
+        require(changed == 0, "widget material changed when the foreground window changed");
+    }
+}
+
+void mouseEvent(DWORD flags, DWORD amount = 0) {
+    INPUT event{};
+    event.type = INPUT_MOUSE;
+    event.mi.dwFlags = flags;
+    event.mi.mouseData = amount;
+    require(SendInput(1, &event, sizeof(event)) == 1, "could not send a physical mouse event");
+}
+
+SCROLLBARINFO verticalBar(HWND list) {
+    SCROLLBARINFO bar{sizeof(bar)};
+    if (GetScrollBarInfo(list, OBJID_VSCROLL, &bar) &&
+        !(bar.rgstate[0] & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN)) &&
+        bar.xyThumbBottom > bar.xyThumbTop)
+        return bar;
+    // Some window systems expose nonclient scrollbar information only to the
+    // owning process. The list client edge and its documented item/page counts
+    // still locate the native track and the center of the grip.
+    require((GetWindowLongW(list, GWL_STYLE) & WS_VSCROLL) != 0, "overflowing list has no vertical scrollbar");
+    RECT client{}, window{};
+    GetClientRect(list, &client);
+    GetWindowRect(list, &window);
+    MapWindowPoints(list, HWND_DESKTOP, reinterpret_cast<POINT *>(&client), 2);
+    bar.rcScrollBar = {client.right, client.top, window.right, client.bottom};
+    require(bar.rcScrollBar.right > bar.rcScrollBar.left, "list client has no vertical scrollbar gutter");
+    bar.dxyLineButton = GetSystemMetrics(SM_CYVSCROLL);
+    const int length = client.bottom - client.top - 2 * bar.dxyLineButton;
+    const int count = static_cast<int>(send(list, LVM_GETITEMCOUNT));
+    const int page = static_cast<int>(send(list, LVM_GETCOUNTPERPAGE));
+    const int first = static_cast<int>(send(list, LVM_GETTOPINDEX));
+    const int grip = std::max(GetSystemMetrics(SM_CYVTHUMB), MulDiv(length, page, count));
+    bar.xyThumbTop = bar.dxyLineButton + MulDiv(length - grip, first, std::max(1, count - page));
+    bar.xyThumbBottom = bar.xyThumbTop + grip;
+    return bar;
+}
+
+void checkScrolling(HWND widget, HWND list, POINT origin, const fs::path &output) {
+    constexpr int itemCount = 35;
+    HWND edit = control(widget, 101);
+    for (int n = static_cast<int>(send(list, LVM_GETITEMCOUNT)); n < itemCount; ++n) {
+        const auto label = L"滚动 " + std::to_wstring(n + 1);
+        send(edit, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(label.c_str()));
+        send(control(widget, 102), BM_CLICK);
+    }
+    require(send(list, LVM_GETITEMCOUNT) == itemCount, "scroll fixture has the wrong task count");
+    const RECT listRect = relativeControl(list, origin);
+    const POINT viewport{origin.x + (listRect.left + listRect.right) / 2,
+                         origin.y + (listRect.top + listRect.bottom) / 2};
+    const POINT parked{origin.x + 40, origin.y + 20};
+    // A click on the draggable title restores focus without selecting a list row.
+    clickOwnedWindow(widget, {origin.x + 64 + 169, origin.y + 44 + 84});
+    pump(150);
+    send(list, LVM_ENSUREVISIBLE, 0, FALSE);
+    waitFor([&] { return send(list, LVM_GETTOPINDEX) == 0; }, "could not reach the first task");
+    require(GetAncestor(WindowFromPoint(viewport), GA_ROOT) == widget, "list under pointer is obscured");
+    require(SetCursorPos(viewport.x, viewport.y) != 0, "cannot move mouse over task list");
+    UINT lines = 3;
+    SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
+    if (lines) {
+        mouseEvent(MOUSEEVENTF_WHEEL, static_cast<DWORD>(-WHEEL_DELTA));
+        waitFor([&] { return send(list, LVM_GETTOPINDEX) > 0; }, "real mouse wheel did not move the list");
+        std::cout << "Wheel moved first visible task to " << send(list, LVM_GETTOPINDEX) << std::endl;
+    }
+    send(list, LVM_ENSUREVISIBLE, 0, FALSE);
+    waitFor([&] { return send(list, LVM_GETTOPINDEX) == 0; }, "could not reset list to its top");
+    SCROLLBARINFO start = verticalBar(list);
+    SCROLLBARINFO horizontal{sizeof(horizontal)};
+    const bool horizontalVisible =
+        GetScrollBarInfo(list, OBJID_HSCROLL, &horizontal)
+            ? !(horizontal.rgstate[0] & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN))
+            : (GetWindowLongW(list, GWL_STYLE) & WS_HSCROLL) != 0;
+    require(!horizontalVisible, "short task titles produced a second horizontal scrollbar");
+    require(SetCursorPos(parked.x, parked.y), "could not park pointer");
+    pump(180);
+    Shot before(origin);
+    const auto &b = start.rcScrollBar;
+    const POINT thumb{(b.left + b.right) / 2, b.top + (start.xyThumbTop + start.xyThumbBottom) / 2};
+    const int endY =
+        b.bottom - std::max<LONG>(1, start.dxyLineButton) - (start.xyThumbBottom - start.xyThumbTop) / 2 - 1;
+    require(GetAncestor(WindowFromPoint(thumb), GA_ROOT) == widget, "native scrollbar thumb is obscured");
+    require(SetCursorPos(thumb.x, thumb.y) != 0, "cannot position pointer on scrollbar");
+    mouseEvent(primaryButton(true));
+    pump(90);
+    for (int n = 1; n <= 10; ++n) {
+        SetCursorPos(thumb.x, thumb.y + (endY - thumb.y) * n / 10);
+        pump(30);
+    }
+    mouseEvent(primaryButton(false));
+    SetCursorPos(parked.x, parked.y);
+    pump(200);
+    int at = static_cast<int>(send(list, LVM_GETTOPINDEX)),
+        perPage = static_cast<int>(send(list, LVM_GETCOUNTPERPAGE));
+    SCROLLBARINFO finish = verticalBar(list);
+    std::cout << "Scrollbar drag: first=" << at << " visible=" << perPage << " total=" << itemCount << " thumb "
+              << start.xyThumbTop << " -> " << finish.xyThumbTop << std::endl;
+    require(at >= itemCount - perPage - 2 && at < itemCount,
+            "dragging the native thumb failed to reach the final page");
+    require(finish.xyThumbTop > start.xyThumbBottom && EqualRect(&start.rcScrollBar, &finish.rcScrollBar),
+            "scrollbar geometry did not track the native drag");
+    Shot after(origin);
+    // The top and bottom frames share the same background and contain equally short titles.
+    // A second visible moving thumb would create another run across the right edge of the list.
+    for (const auto &position : {start, finish}) {
+        const int y = b.top - origin.y + (position.xyThumbTop + position.xyThumbBottom) / 2;
+        const int right = b.right - origin.x, left = b.left - origin.x;
+        int runs = 0;
+        bool changing = false;
+        for (int x = std::max(0, left - 18); x < right; ++x) {
+            const auto a = before.pixel(x, y), z = after.pixel(x, y);
+            bool moved = std::max({std::abs(a.r - z.r), std::abs(a.g - z.g), std::abs(a.b - z.b)}) >= 8;
+            if (moved && !changing) ++runs;
+            changing = moved;
+        }
+        std::cout << "Moving thumb bands at y=" << y << ": " << runs << std::endl;
+        require(runs == 1, "the captured frames do not show exactly one moving thumb at the native position");
+    }
+    if (!output.empty()) {
+        before.save(output / "scroll-top.bmp");
+        after.save(output / "scroll-bottom.bmp");
+    }
+}
+
 int run(const fs::path &exe, const fs::path &output) {
     // Actual screen capture is inappropriate on a shared desktop.
     if (!envIs(L"RUNNER_ENVIRONMENT", L"github-hosted") && !envIs(L"DESKTOP_TODO_ISOLATED_VISUAL_TEST", L"1")) {
@@ -195,7 +394,7 @@ int run(const fs::path &exe, const fs::path &output) {
     Fixture blue(0, origin.x, origin.y, fixtureWidth, fixtureHeight),
         orange(1, origin.x, origin.y, fixtureWidth, fixtureHeight);
     Fixture translucent(2, origin.x + 8, origin.y + 76, 30, 46, true),
-        opaque(2, origin.x + 8, origin.y + 172, 30, 46);
+        opaque(2, origin.x + 8, origin.y + 172, 30, 46, false, true);
     TestDirectory data;
     require(SetEnvironmentVariableW(L"DESKTOP_TODO_TEST_DATA_DIR", data.path.c_str()) != 0,
             "cannot isolate database");
@@ -206,7 +405,7 @@ int run(const fs::path &exe, const fs::path &output) {
     wchar_t label[80]{};
     send(mode, WM_GETTEXT, 80, reinterpret_cast<LPARAM>(label));
     if (!wcsstr(label, L"置顶")) selectWindowMode(mode, 2);
-    require((GetWindowLongW(app.window, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0,
+    waitFor([&] { return (GetWindowLongW(app.window, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0; },
             "widget did not enter always-on-top mode");
     HWND input = control(app.window, 101), list = control(app.window, 103);
     for (const wchar_t *title : {L"周五前完成阅读", L"整理下周的计划", L"核对工作清单"}) {
@@ -292,8 +491,6 @@ int run(const fs::path &exe, const fs::path &output) {
             }
         }
     }
-    send(control(app.window, 107), BM_CLICK);
-    app.assertCleanExit();
     const auto background = measure(regions[0], shots), positive = measure(regions[1], shots),
                negative = measure(regions[2], shots);
     if (std::all_of(shots.begin(), shots.end(), [](const Shot &shot) {
@@ -316,6 +513,10 @@ int run(const fs::path &exe, const fs::path &output) {
         pass = pass && m.medianChange >= 6 && m.fraction >= .70 && m.medianRepeat <= 2;
     }
     require(pass, "some parts of the widget did not transmit the background change");
+    checkActivation(app.window, opaque.window, list, origin, editRect, listRect, output);
+    checkScrolling(app.window, list, origin, output);
+    send(control(app.window, 107), BM_CLICK);
+    app.assertCleanExit();
     return 0;
 }
 } // namespace

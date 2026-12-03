@@ -3,7 +3,6 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <commctrl.h>
-#include <dwmapi.h>
 #include <imm.h>
 #include <objidl.h>
 #include <gdiplus.h>
@@ -14,6 +13,7 @@
 #include <vector>
 
 #include "desktop_mode.h"
+#include "desktop_wallpaper.h"
 #include "input_accessibility.h"
 #include "task_store.h"
 #include "window_material.h"
@@ -28,7 +28,7 @@ constexpr wchar_t kClass[] = L"DesktopTodoNativeWindow";
 enum ControlId { Input = 101, Add, List, Remove, Mode, Status, Close, Undo };
 constexpr UINT StartDesktop = WM_APP + 1;
 constexpr UINT PresentGlass = WM_APP + 2;
-constexpr UINT RefreshMaterial = WM_APP + 3;
+constexpr UINT RefreshBackdrop = WM_APP + 3;
 constexpr UINT_PTR ProgressTimer = 1, DateTimer = 2, CaretTimer = 3, LightTimer = 4;
 
 int effectiveDpi(HWND window) {
@@ -46,13 +46,74 @@ int effectiveDpi(HWND window) {
     return value > 0 ? value : 96;
 }
 
+// The cached wallpaper is only a valid lens source while Explorer is directly
+// behind the widget. Observe desktop geometry changes without reading screen pixels.
+class WallpaperEvents {
+public:
+    ~WallpaperEvents() { watch(nullptr); }
+    bool watch(HWND target) {
+        if (target == window_) return target != nullptr && geometry_ && foreground_;
+        if (geometry_) UnhookWinEvent(geometry_);
+        if (foreground_) UnhookWinEvent(foreground_);
+        geometry_ = foreground_ = nullptr;
+        window_ = target;
+        pending_ = false;
+        iconsChanged_ = true;
+        current_ = target ? this : nullptr;
+        if (!target) return false;
+        constexpr DWORD flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        geometry_ = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_NAMECHANGE, nullptr, onChange,
+                                    0, 0, flags);
+        foreground_ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, onChange,
+                                      0, 0, flags);
+        return geometry_ && foreground_;
+    }
+    void acknowledge() { pending_ = false; }
+    bool takeIconChanges() {
+        const bool changed = iconsChanged_;
+        iconsChanged_ = false;
+        return changed;
+    }
+
+private:
+    HWND window_{};
+    HWINEVENTHOOK geometry_{}, foreground_{};
+    bool pending_ = false, iconsChanged_ = false;
+    inline static thread_local WallpaperEvents* current_{};
+    static void CALLBACK onChange(HWINEVENTHOOK, DWORD event, HWND source, LONG object, LONG child,
+                                  DWORD, DWORD) {
+        auto* self = current_;
+        if (!self || !source) return;
+        if (event != EVENT_SYSTEM_FOREGROUND) {
+            if (object != OBJID_WINDOW && object != OBJID_CLIENT) return;
+            const bool geometry = event == EVENT_OBJECT_CREATE || event == EVENT_OBJECT_DESTROY ||
+                                  event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_HIDE ||
+                                  event == EVENT_OBJECT_REORDER || event == EVENT_OBJECT_LOCATIONCHANGE;
+            if (!geometry && event != EVENT_OBJECT_STATECHANGE && event != EVENT_OBJECT_NAMECHANGE) return;
+            // A wallpaper engine may attach a child to Explorer's desktop host.
+            // Regular child controls in applications do not affect the backdrop.
+            if (GetWindowLongPtrW(source, GWL_STYLE) & WS_CHILD) {
+                wchar_t name[16]{};
+                GetClassNameW(GetAncestor(source, GA_ROOT), name, 16);
+                if (wcscmp(name, L"WorkerW") && wcscmp(name, L"Progman")) return;
+                GetClassNameW(source, name, 16);
+                if (!wcscmp(name, L"SysListView32")) self->iconsChanged_ = true;
+                else if (!geometry || child != CHILDID_SELF) return;
+            } else if (!geometry || child != CHILDID_SELF) return;
+        }
+        if (!self->pending_) self->pending_ = PostMessageW(self->window_, RefreshBackdrop, 0, 0) != FALSE;
+    }
+};
+
 struct Widget {
     InputAccessibleName inputName;
     HWND hwnd{}, originalOwner{}, input{}, add{}, list{}, remove{}, undo{}, mode{}, status{}, close{};
     HFONT font{};
     window_material::Mode material = window_material::Mode::Opaque;
     LayeredPresenter presenter;
-    bool framePending = false, materialPending = false, caretOn = false, lightPending = false;
+    glass::DesktopWallpaper wallpaper;
+    WallpaperEvents wallpaperEvents;
+    bool framePending = false, caretOn = false, lightPending = false;
     float lightX = .24f, lightY = .12f;
     int dpi = 96, currentMode = 0, clipWidth = -1, clipHeight = -1;
     bool populating = false, motion = false, updatingTheme = false, clipped = false, ready = false;
@@ -111,7 +172,7 @@ struct Widget {
     void updateFont() {
         HFONT old = font;
         font =
-            CreateFontW(-px(15), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+            CreateFontW(-px(16), 0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                         CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
         for (HWND c : {input, add, list, remove, undo, mode, status, close})
             SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
@@ -124,6 +185,20 @@ struct Widget {
     void requestFrame() {
         if (ready && usesLayeredWindow() && !framePending && !IsIconic(hwnd))
             framePending = PostMessageW(hwnd, PresentGlass, 0, 0) != FALSE;
+    }
+
+    void refreshBackdrop() {
+        if (!ready) return;
+        const bool desktop = currentMode == 1 && usesLayeredWindow() && !IsIconic(hwnd);
+        const bool watching = wallpaperEvents.watch(desktop ? hwnd : nullptr);
+        if (wallpaperEvents.takeIconChanges()) wallpaper.invalidateIcons();
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        MapWindowPoints(hwnd, HWND_DESKTOP, reinterpret_cast<POINT*>(&client), 2);
+        const bool changed = wallpaper.update(hwnd, watching, client);
+        if (surface.setBackdrop(wallpaper.sampler(), {client.left, client.top}) || changed) {
+            invalidate();
+        }
     }
 
     void resetCaret() {
@@ -245,6 +320,7 @@ struct Widget {
             if (ready) {
                 resetCaret();
                 rows.configure(surface.colors, dpi, font, motion);
+                refreshBackdrop();
                 layout();
             }
         }
@@ -291,6 +367,13 @@ struct Widget {
         return true;
     }
 
+    void fitTaskColumn() {
+        RECT client{};
+        GetClientRect(list, &client);
+        const int width = std::max(1L, client.right - 1);
+        if (ListView_GetColumnWidth(list, 0) != width) ListView_SetColumnWidth(list, 0, width);
+    }
+
     void layout() {
         if (!ready) return;
         RECT r{};
@@ -318,9 +401,7 @@ struct Widget {
         const int inset = px(9);
         move(list, card.left + inset, card.top + inset, card.right - card.left - 2 * inset,
              card.bottom - card.top - 2 * inset);
-        RECT lr{};
-        GetClientRect(list, &lr);
-        ListView_SetColumnWidth(list, 0, std::max(1L, lr.right - 1));
+        fitTaskColumn();
 
         const int actionSize = px(compactLayout ? 32 : 36);
         const int centerY = (composer.top + composer.bottom) / 2;
@@ -418,6 +499,7 @@ struct Widget {
             ListView_SetCheckState(list, i, tasks[i].done);
         }
         SendMessageW(list, WM_SETREDRAW, TRUE, 0);
+        fitTaskColumn();
         populating = false;
         rows.refreshed();
         updateActions();
@@ -514,6 +596,7 @@ struct Widget {
         std::wstring error;
         if (ApplyWindowMode(hwnd, originalOwner, id, error)) {
             currentMode = id;
+            refreshBackdrop();
             counts(false);
         } else if (!startup) {
             setStatus(error);
@@ -560,8 +643,14 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             w->layout();
         else
             w->finishProgress();
-        if (w->ready) w->resetCaret();
+        if (w->ready) {
+            w->refreshBackdrop();
+            w->resetCaret();
+        }
         return 0;
+    case WM_MOVE:
+        if (w->ready && w->currentMode == 1) w->refreshBackdrop();
+        break;
     case WM_DPICHANGED: {
         w->dpi = HIWORD(wp);
         if (w->ready) w->updateFont();
@@ -569,6 +658,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top,
                      SWP_NOZORDER | SWP_NOACTIVATE);
         w->layout();
+        w->refreshBackdrop();
         return 0;
     }
     case WM_GETMINMAXINFO: {
@@ -662,21 +752,25 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case PresentGlass:
         w->present();
         return 0;
-    case WM_ACTIVATE:
-    case WM_POWERBROADCAST:
-        if (w->ready && !w->materialPending)
-            w->materialPending = PostMessageW(hwnd, RefreshMaterial, 0, 0) != FALSE;
-        break;
-    case RefreshMaterial:
-        w->materialPending = false;
-        if (w->ready) w->preferences();
+    case RefreshBackdrop:
+        w->wallpaperEvents.acknowledge();
+        w->refreshBackdrop();
         return 0;
+    case WM_POWERBROADCAST:
+        if (w->ready && (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND)) {
+            w->wallpaper.invalidate();
+            w->refreshBackdrop();
+            w->requestFrame();
+        }
+        break;
+    case WM_DISPLAYCHANGE:
     case WM_SETTINGCHANGE:
     case WM_THEMECHANGED:
     case WM_SYSCOLORCHANGE:
-    case WM_DWMCOMPOSITIONCHANGED:
-    case WM_DWMCOLORIZATIONCOLORCHANGED:
-        if (w->ready) w->preferences(false, true);
+        if (w->ready) {
+            w->wallpaper.invalidate();
+            w->preferences(false, true);
+        }
         break;
     case WM_TIMER:
         if (wp == ProgressTimer) w->advanceProgress();
@@ -713,6 +807,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_DESTROY:
         w->ready = false;
+        w->wallpaperEvents.watch(nullptr);
         w->inputName.clear();
         PostQuitMessage(0);
         return 0;

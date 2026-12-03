@@ -2,6 +2,7 @@
 #define NOMINMAX
 #endif
 #include "task_list_view.h"
+#include "glass_text.h"
 #include "task_store.h"
 #include "widget_surface.h"
 #include <algorithm>
@@ -133,8 +134,21 @@ void TaskListView::configure(const Theme& theme, int dpi, HFONT font, bool anima
     theme_ = theme;
     for (auto& pixels : checkPixels_) pixels.clear();
     emptyPixels_.clear();
-    font_ = font;
     dpi = std::max(1, dpi);
+    if (!font_ || font != sourceFont_ || dpi != dpi_) {
+        LOGFONTW body{};
+        const HFONT source = font ? font : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+        if (GetObjectW(source, sizeof(body), &body)) {
+            body.lfHeight = -std::max<int>(std::abs(body.lfHeight), MulDiv(17, dpi, 96));
+            body.lfWeight = std::max<LONG>(body.lfWeight, FW_SEMIBOLD);
+            if (HFONT next = CreateFontIndirectW(&body)) {
+                SendMessageW(list_, WM_SETFONT, reinterpret_cast<WPARAM>(next), FALSE);
+                if (font_) DeleteObject(font_);
+                font_ = next;
+                sourceFont_ = font;
+            }
+        }
+    }
     if (!spacer_ || dpi != dpi_) {
         dpi_ = dpi;
         adjustRowHeight();
@@ -219,6 +233,12 @@ void TaskListView::release() {
         ListView_SetImageList(list_, previousImages_, LVSIL_SMALL);
         ImageList_Destroy(spacer_);
         spacer_ = nullptr;
+    }
+    if (font_) {
+        if (reinterpret_cast<HFONT>(SendMessageW(list_, WM_GETFONT, 0, 0)) == font_)
+            SendMessageW(list_, WM_SETFONT, reinterpret_cast<WPARAM>(sourceFont_), FALSE);
+        DeleteObject(font_);
+        font_ = nullptr;
     }
     list_ = nullptr;
 }
@@ -338,16 +358,11 @@ void TaskListView::drawRow(Graphics& g, const Font& font, int row, int width, in
     g.SetClip(text, CombineModeIntersect);
     StringFormat format(StringFormat::GenericTypographic());
     configureText(format, false);
-    SolidBrush inkBrush(blend(ink, muted, amount));
-    g.DrawString(task.title.data(), static_cast<INT>(task.title.size()), &font, text, &format, &inkBrush);
-    if (amount > 0 && !task.title.empty()) {
-        RectF measured;
-        g.MeasureString(task.title.data(), static_cast<INT>(task.title.size()), &font, PointF(), &format,
-                        &measured);
-        const float extent = std::min(text.Width, measured.Width) * amount;
-        Pen strike(blend(ink, muted, amount), std::max(1.f, scale * .8f));
-        g.DrawLine(&strike, text.X, height * .5f, text.X + extent, height * .5f);
-    }
+    // The filled check already identifies completed tasks. Keeping the numeral or
+    // CJK strokes intact matters especially for one-character task titles.
+    const COLORREF titleInk = blend(ink, muted, .16f * amount).ToCOLORREF();
+    drawLegibleText(g, task.title.data(), static_cast<INT>(task.title.size()), font, text, format,
+                    titleInk, theme_, scale);
     g.Restore(saved);
     if (focus) {
         Pen edge(tone(theme_.highContrast ? ink : theme_.accent, theme_.highContrast ? 255 : 220),
@@ -396,9 +411,9 @@ void TaskListView::drawEmpty(Graphics& g, const Font& font, int width, int heigh
     }
     StringFormat format(StringFormat::GenericTypographic());
     configureText(format, true);
-    SolidBrush label(tone(theme_.muted));
     const RectF bounds(0.f, withIcon ? cy + 23 * s : 0.f, w, withIcon ? 29 * s : h);
-    g.DrawString(L"暂无待办", -1, &font, bounds, &format, &label);
+    const COLORREF labelInk = blend(theme_.ink, theme_.muted, .40f).ToCOLORREF();
+    drawLegibleText(g, L"暂无待办", -1, font, bounds, format, labelInk, theme_, s);
 }
 
 void TaskListView::paint(HDC dc, const RECT& requested) {
