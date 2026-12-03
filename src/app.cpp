@@ -275,12 +275,18 @@ struct Widget {
             break;
         case WM_SETFOCUS:
         case WM_KILLFOCUS:
+        case WM_NCLBUTTONDOWN:
         case WM_MOUSEWHEEL:
         case WM_VSCROLL:
         case WM_HSCROLL:
         case WM_MOUSELEAVE:
         case BM_SETSTATE:
             w->requestFrame();
+            break;
+        case LVM_ENSUREVISIBLE:
+        case LVM_SCROLL:
+            // The common control can move pixels without issuing WM_PAINT.
+            if (child == w->list) w->requestFrame();
             break;
         }
         return result;

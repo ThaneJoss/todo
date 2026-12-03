@@ -297,8 +297,10 @@ void checkScrolling(HWND widget, HWND list, POINT origin, const fs::path &output
         mouseEvent(MOUSEEVENTF_WHEEL, static_cast<DWORD>(-WHEEL_DELTA));
         waitFor([&] { return send(list, LVM_GETTOPINDEX) > 0; }, "real mouse wheel did not move the list");
         std::cout << "Wheel moved first visible task to " << send(list, LVM_GETTOPINDEX) << std::endl;
+        // Return by the same user interaction that moved the viewport. A direct
+        // LVM_ENSUREVISIBLE updates the logical position before native painting.
+        mouseEvent(MOUSEEVENTF_WHEEL, WHEEL_DELTA);
     }
-    send(list, LVM_ENSUREVISIBLE, 0, FALSE);
     waitFor([&] { return send(list, LVM_GETTOPINDEX) == 0; }, "could not reset list to its top");
     SCROLLBARINFO start = verticalBar(list);
     SCROLLBARINFO horizontal{sizeof(horizontal)};
@@ -308,7 +310,7 @@ void checkScrolling(HWND widget, HWND list, POINT origin, const fs::path &output
             : (GetWindowLongW(list, GWL_STYLE) & WS_HSCROLL) != 0;
     require(!horizontalVisible, "short task titles produced a second horizontal scrollbar");
     require(SetCursorPos(parked.x, parked.y), "could not park pointer");
-    pump(180);
+    pump(350);
     Shot before(origin);
     const auto &b = start.rcScrollBar;
     const POINT thumb{(b.left + b.right) / 2, b.top + (start.xyThumbTop + start.xyThumbBottom) / 2};
@@ -324,7 +326,7 @@ void checkScrolling(HWND widget, HWND list, POINT origin, const fs::path &output
     }
     mouseEvent(primaryButton(false));
     SetCursorPos(parked.x, parked.y);
-    pump(200);
+    pump(350);
     int at = static_cast<int>(send(list, LVM_GETTOPINDEX)),
         perPage = static_cast<int>(send(list, LVM_GETCOUNTPERPAGE));
     SCROLLBARINFO finish = verticalBar(list);
@@ -335,26 +337,68 @@ void checkScrolling(HWND widget, HWND list, POINT origin, const fs::path &output
     require(finish.xyThumbTop > start.xyThumbBottom && EqualRect(&start.rcScrollBar, &finish.rcScrollBar),
             "scrollbar geometry did not track the native drag");
     Shot after(origin);
-    // The top and bottom frames share the same background and contain equally short titles.
-    // A second visible moving thumb would create another run across the right edge of the list.
-    for (const auto &position : {start, finish}) {
-        const int y = b.top - origin.y + (position.xyThumbTop + position.xyThumbBottom) / 2;
-        const int right = b.right - origin.x, left = b.left - origin.x;
-        int runs = 0;
-        bool changing = false;
-        for (int x = std::max(0, left - 18); x < right; ++x) {
-            const auto a = before.pixel(x, y), z = after.pixel(x, y);
-            bool moved = std::max({std::abs(a.r - z.r), std::abs(a.g - z.g), std::abs(a.b - z.b)}) >= 8;
-            if (moved && !changing) ++runs;
-            changing = moved;
-        }
-        std::cout << "Moving thumb bands at y=" << y << ": " << runs << std::endl;
-        require(runs == 1, "the captured frames do not show exactly one moving thumb at the native position");
-    }
     if (!output.empty()) {
         before.save(output / "scroll-top.bmp");
         after.save(output / "scroll-bottom.bmp");
     }
+    const int left = b.left - origin.x, top = b.top - origin.y, right = b.right - origin.x;
+    const int height = b.bottom - b.top, width = right - left, center = (left + right) / 2;
+    const int scanLeft = std::max(0, left - 18);
+    auto delta = [&](int x, int y) {
+        const auto a = before.pixel(x, y), z = after.pixel(x, y);
+        return std::max({std::abs(a.r - z.r), std::abs(a.g - z.g), std::abs(a.b - z.b)});
+    };
+    std::cout << "Scrollbar capture: rect " << left << ',' << top << " .. " << right << ',' << top + height
+              << ", local native grip " << start.xyThumbTop << ".." << start.xyThumbBottom << " -> "
+              << finish.xyThumbTop << ".." << finish.xyThumbBottom << std::endl;
+    std::ofstream profile;
+    if (!output.empty()) {
+        profile.open(output / "scroll-profile.tsv");
+        profile << "x=" << scanLeft << ".." << right << " native x=" << left << ".." << right
+                << " center=" << center << " native y=" << top << ".." << top + height << "\n"
+                << "y\tbeforeCenterRGB\tafterCenterRGB\tmaxDelta\tchangedColumns\n";
+        for (int y = top; y < top + height; ++y) {
+            int peak = 0;
+            std::string changes;
+            for (int x = scanLeft; x < right; ++x) {
+                const int value = delta(x, y);
+                peak = std::max(peak, value);
+                changes += value >= 8 ? '#' : '.';
+            }
+            profile << y << '\t' << std::hex << (before.data[y * fixtureWidth + center] & 0xffffff) << '\t'
+                    << (after.data[y * fixtureWidth + center] & 0xffffff) << std::dec << '\t' << peak << '\t'
+                    << changes << '\n';
+        }
+    }
+    // Require one narrow, continuous band over most of each native grip. A
+    // horizontal task separator affects only a few rows. A second scrollbar
+    // contributes a separate band; an absent or shifted grip fails the test.
+    bool unique = true;
+    for (const auto &position : {start, finish}) {
+        const int first = top + position.xyThumbTop, last = top + position.xyThumbBottom;
+        const int minCoverage = std::max(2, (last - first) * 2 / 3);
+        int runs = 0, begin = right, end = scanLeft - 1, peakCoverage = 0;
+        bool changing = false;
+        for (int x = scanLeft; x < right; ++x) {
+            int count = 0;
+            for (int y = first; y < last; ++y)
+                if (delta(x, y) >= 8) ++count;
+            const bool moved = count >= minCoverage;
+            if (moved) {
+                begin = std::min(begin, x);
+                end = std::max(end, x);
+            }
+            if (moved && !changing) ++runs;
+            changing = moved;
+            peakCoverage = std::max(peakCoverage, count);
+        }
+        std::cout << "Moving thumb y=" << first << ".." << last << " bands=" << runs << " x=" << begin << ".."
+                  << end << " peak coverage=" << peakCoverage << '/' << last - first << std::endl;
+        unique = unique && runs == 1 && begin >= left && end < right &&
+                 std::abs((begin + end) / 2 - center) <= std::max(2, width / 5) &&
+                 end - begin + 1 <= std::max(6, width / 2);
+    }
+    require(unique, "captured frames must show one slim moving thumb centered on each native grip");
 }
 
 int run(const fs::path &exe, const fs::path &output) {
@@ -523,7 +567,20 @@ int run(const fs::path &exe, const fs::path &output) {
 int wmain(int argc, wchar_t **argv) {
     try {
         require(argc == 2 || argc == 3, "usage: transparency app.exe [screenshot-directory]");
-        return run(fs::absolute(argv[1]), argc == 3 ? fs::absolute(argv[2]) : fs::path{});
+        fs::path output;
+        if (argc == 3)
+            output = fs::absolute(argv[2]);
+        else {
+            const DWORD size = GetEnvironmentVariableW(L"DESKTOP_TODO_VISUAL_OUTPUT", nullptr, 0);
+            if (size) {
+                std::wstring value(size, L'\0');
+                const DWORD length = GetEnvironmentVariableW(L"DESKTOP_TODO_VISUAL_OUTPUT", value.data(), size);
+                require(length && length < size, "invalid screenshot directory");
+                value.resize(length);
+                output = fs::absolute(value);
+            }
+        }
+        return run(fs::absolute(argv[1]), output);
     } catch (const std::exception &e) {
         std::cerr << e.what() << '\n';
         return 1;

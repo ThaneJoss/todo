@@ -3,6 +3,7 @@
 #include "glass_controls.h"
 #include "widget_surface.h"
 
+#include <commctrl.h>
 #include <objidl.h>
 #include <oleacc.h>
 #include <gdiplus.h>
@@ -65,27 +66,44 @@ void paintScrollBar(HWND root, HWND list, bool vertical, Bitmap& frame, const Wi
     if (!(style & (vertical ? WS_VSCROLL : WS_HSCROLL))) return;
     SCROLLBARINFO bar{};
     bar.cbSize = sizeof(bar);
-    if (!GetScrollBarInfo(list, vertical ? OBJID_VSCROLL : OBJID_HSCROLL, &bar) ||
-        (bar.rgstate[0] & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN)))
-        return;
-    SCROLLINFO info{};
-    info.cbSize = sizeof(info);
-    info.fMask = SIF_RANGE | SIF_PAGE | SIF_POS | SIF_TRACKPOS;
-    if (!GetScrollInfo(list, vertical ? SB_VERT : SB_HORZ, &info)) return;
-
+    const bool hasBar = GetScrollBarInfo(list, vertical ? OBJID_VSCROLL : OBJID_HSCROLL, &bar) &&
+                        !(bar.rgstate[0] & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN)) &&
+                        !IsRectEmpty(&bar.rcScrollBar);
+    if (!hasBar) {
+        // The physical nonclient gutter remains available if the accessibility
+        // provider has not updated its bounds after a ListView layout change.
+        RECT window{}, client{};
+        if (!GetWindowRect(list, &window) || !GetClientRect(list, &client)) return;
+        MapWindowPoints(list, HWND_DESKTOP, reinterpret_cast<POINT*>(&client), 2);
+        bar.rcScrollBar = vertical ? RECT{client.right, client.top, window.right, client.bottom}
+                                   : RECT{client.left, client.bottom, client.right, window.bottom};
+    }
     RECT bounds = bar.rcScrollBar;
     MapWindowPoints(HWND_DESKTOP, root, reinterpret_cast<POINT*>(&bounds), 2);
     const int length = vertical ? bounds.bottom - bounds.top : bounds.right - bounds.left;
     const int width = vertical ? bounds.right - bounds.left : bounds.bottom - bounds.top;
     if (width <= 0 || length < 3) return;
-    const auto range = static_cast<long long>(info.nMax) - info.nMin + 1;
-    if (range <= std::max(1u, info.nPage)) return;
 
     int first = bar.xyThumbTop, last = bar.xyThumbBottom;
     // The native thumb bounds already account for arrow buttons and tracking.
     // Only infer a thumb from the range when the theme omits usable bounds.
-    if (first < 0 || last > length || last <= first) {
-        const int arrow = std::clamp(bar.dxyLineButton, 0, length / 2);
+    if (!hasBar || first < 0 || last > length || last <= first) {
+        SCROLLINFO info{};
+        info.cbSize = sizeof(info);
+        info.fMask = SIF_RANGE | SIF_PAGE | SIF_POS | SIF_TRACKPOS;
+        bool hasRange = GetScrollInfo(list, vertical ? SB_VERT : SB_HORZ, &info) != FALSE;
+        if (vertical && (!hasRange || info.nMax <= info.nMin)) {
+            info.nMin = 0;
+            info.nMax = ListView_GetItemCount(list) - 1;
+            info.nPage = std::max(1, ListView_GetCountPerPage(list));
+            info.nPos = info.nTrackPos = ListView_GetTopIndex(list);
+        } else if (!hasRange) {
+            return;
+        }
+        const auto range = static_cast<long long>(info.nMax) - info.nMin + 1;
+        if (range <= std::max(1u, info.nPage)) return;
+        const int button = hasBar && bar.dxyLineButton > 0 ? bar.dxyLineButton : width;
+        const int arrow = std::clamp(button, 0, length / 2);
         const int track = length - 2 * arrow;
         if (track <= 0) return;
         const int span = std::clamp(static_cast<int>(track * static_cast<long long>(info.nPage) / range),
@@ -98,6 +116,7 @@ void paintScrollBar(HWND root, HWND list, bool vertical, Bitmap& frame, const Wi
     }
 
     Graphics g(&frame);
+    g.SetPageUnit(UnitPixel);
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetClip(Rect(bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top));
     // Keep the native scrollbar's full hit area. The reference visual is just a

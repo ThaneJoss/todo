@@ -38,7 +38,18 @@ jobs:
         run: cmake --build build --config Release --parallel
 
       - name: Run CTest
+        env:
+          DESKTOP_TODO_VISUAL_OUTPUT: ${{ runner.temp }}/desktop-todo-visual
         run: ctest --test-dir build -C Release --verbose --no-tests=error
+
+      - name: Save screen captures when the visual test fails
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: visual-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/desktop-todo-visual
+          if-no-files-found: ignore
+          retention-days: 3
 
       - name: Create installer from the tested binary
         shell: pwsh
