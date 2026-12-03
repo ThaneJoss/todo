@@ -23,6 +23,19 @@ Windows 10 / 11 x64 本地待办小组件。可以在桌面直接添加、勾选
 
 预览使用 NPS/C. Bubar 拍摄、列为公有领域的森林照片。[Hoh Rain Forest，国家公园管理局](https://npgallery.nps.gov/AssetDetail/42a056f8-1dd8-b71b-0bd9-1ec7eb496266)
 
+## 官网与 API
+
+官网使用同一个 Cloudflare Worker。[介绍页](https://todo.thanejoss.com/) 提供 Windows 下载和操作实录。[API v1 入口](https://todo.thanejoss.com/api/v1) 支持 GET 和 HEAD。GET 返回 `{"name":"todo","version":"v1"}`。目前桌面端仍将待办保存在本机。
+
+在 Cloudflare 的 Workers Builds 中连接本仓库，项目名填 `todo`，生产分支选 `main`，根目录使用仓库根目录，构建命令留空，部署命令使用默认的 `npx wrangler deploy`。[Wrangler 配置](wrangler.jsonc) 声明了自定义域名 `todo.thanejoss.com`，部署账户需管理 `thanejoss.com` 区域。官网文件位于 [web/public](web/public)，API 处理代码位于 [web/worker.js](web/worker.js)。
+
+本地预览使用 Node.js 24，在仓库根目录执行：
+
+```sh
+npm ci
+npm run dev
+```
+
 ## 本地构建
 
 在 Windows 上安装 Visual Studio 2022 或更高版本的 C++ 桌面开发工作负载、Windows SDK 和 CMake。首次配置时会下载并校验固定版本的 SQLite 官方源码。在仓库根目录执行：

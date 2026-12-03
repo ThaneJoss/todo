@@ -1,0 +1,20 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "todo",
+  "main": "./web/worker.js",
+  "compatibility_date": "2026-12-03",
+  "routes": [
+    {
+      "pattern": "todo.thanejoss.com",
+      "custom_domain": true
+    }
+  ],
+  "assets": {
+    "directory": "./web/public",
+    "binding": "ASSETS",
+    "run_worker_first": [
+      "/api",
+      "/api/*"
+    ]
+  }
+}
