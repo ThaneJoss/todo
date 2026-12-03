@@ -1,6 +1,9 @@
 // Exercise the real application across restarts in an isolated temporary database.
 #include <windows.h>
 #include <commctrl.h>
+#include <sqlite3.h>
+#include <memory>
+#include <initializer_list>
 
 #include <cwchar>
 #include <filesystem>
@@ -15,65 +18,19 @@
 namespace {
 
 constexpr int kInput = 101, kAdd = 102, kList = 103, kDelete = 104;
-constexpr int kMode = 105, kStatus = 106, kClose = 107, kUndo = 108;
-
-std::wstring windowText(HWND control) {
-    wchar_t text[512]{};
-    send(control, WM_GETTEXT, 512, reinterpret_cast<LPARAM>(text));
-    return text;
-}
-
-std::string diagnosticText(HWND window) {
-    const auto value = windowText(window);
-    const int size = WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
-    std::string result(size, '\0');
-    if (size) WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), result.data(), size, nullptr, nullptr);
-    return result;
-}
-
-void checkModes(HWND window) {
-    HWND button = control(window, kMode), status = control(window, kStatus);
-    const std::wstring normal = L"窗口模式：普通窗口", top = L"窗口模式：置顶", desktop = L"窗口模式：嵌入桌面";
-    const auto choose = [&](int mode) {
-        selectWindowMode(button, mode);
-        std::cout << "mode=" << mode << " label=" << diagnosticText(button) << " status=" << diagnosticText(status)
-                  << " owner=" << GetWindow(window, GW_OWNER) << " style=" << GetWindowLongPtrW(window, GWL_EXSTYLE) << std::endl;
-    };
-    choose(0);
-    waitFor([&] { return windowText(button) == normal; }, "could not choose ordinary mode");
-    HWND initialOwner = GetWindow(window, GW_OWNER);
-    choose(2);
-    waitFor([&] { return windowText(button) == top && (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST); },
-            "topmost menu item did not set the accessible label and window style");
-    const auto oldStatus = windowText(status);
-    choose(1);
-    waitFor([&] { return windowText(button) == desktop || windowText(status) != oldStatus; },
-            "desktop action did not update the mode or report a failure");
-    if (windowText(button) == desktop) {
-        require(GetWindow(window, GW_OWNER) && !(GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST),
-                "embedded window did not gain an owner and leave the topmost layer");
-        std::cout << "Desktop mode used the available desktop host.\n";
-    } else {
-        require(windowText(button) == top && (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST) &&
-                !windowText(status).empty(), "desktop failure did not preserve the previous topmost mode");
-        std::cout << "Desktop mode reported an unavailable host and retained the previous mode.\n";
-    }
-    choose(0);
-    waitFor([&] {
-        return windowText(button) == normal && !(GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST) &&
-               GetWindow(window, GW_OWNER) == initialOwner;
-    }, "ordinary mode did not restore the original owner and window style");
-}
+constexpr int kClose = 107, kUndo = 108;
 
 void pressKey(HWND control, WPARAM key) {
     const LPARAM scan = static_cast<LPARAM>(MapVirtualKeyW(static_cast<UINT>(key), MAPVK_VK_TO_VSC)) << 16;
-    require(PostMessageW(control, WM_KEYDOWN, key, scan | 1) && PostMessageW(control, WM_KEYUP, key, scan | 0xC0000001),
+    require(PostMessageW(control, WM_KEYDOWN, key, scan | 1) &&
+                PostMessageW(control, WM_KEYUP, key, scan | 0xC0000001),
             "could not post a key to the application");
 }
 
 HWND focusedControl(HWND window) {
     GUITHREADINFO info{sizeof(info)};
-    require(GetGUIThreadInfo(GetWindowThreadProcessId(window, nullptr), &info), "could not inspect keyboard focus");
+    require(GetGUIThreadInfo(GetWindowThreadProcessId(window, nullptr), &info),
+            "could not inspect keyboard focus");
     return info.hwndFocus;
 }
 
@@ -88,12 +45,13 @@ void tabTo(HWND root, HWND target) {
 }
 
 class ControlModifier {
-public:
+  public:
     explicit ControlModifier(HWND target) : targetThread(GetWindowThreadProcessId(target, nullptr)) {
         // Change only the keyboard queue shared with our test process, not the user's global input.
         MSG msg{};
         PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE);
-        require(AttachThreadInput(GetCurrentThreadId(), targetThread, TRUE), "could not join the test input queue");
+        require(AttachThreadInput(GetCurrentThreadId(), targetThread, TRUE),
+                "could not join the test input queue");
         if (GetKeyboardState(saved)) {
             BYTE pressed[256];
             CopyMemory(pressed, saved, sizeof(pressed));
@@ -108,97 +66,290 @@ public:
         SetKeyboardState(saved);
         AttachThreadInput(GetCurrentThreadId(), targetThread, FALSE);
     }
-private:
+
+  private:
     DWORD targetThread;
     BYTE saved[256]{};
 };
 
 LRESULT count(HWND list) { return send(list, LVM_GETITEMCOUNT); }
 LRESULT selected(HWND list) { return send(list, LVM_GETNEXTITEM, static_cast<WPARAM>(-1), LVNI_SELECTED); }
-bool checked(HWND list, int index) {
-    return send(list, LVM_GETITEMSTATE, index, LVIS_STATEIMAGEMASK) == INDEXTOSTATEIMAGEMASK(2);
+enum Row { Heading = 0, Pending = 1, Completed = 2 };
+constexpr wchar_t alpha[] = L"Alpha 交付检查 '中文'";
+constexpr wchar_t bravo[] = L"Bravo 保存到下次";
+constexpr wchar_t charlie[] = L"Charlie 计划";
+
+void expectRows(HWND list, std::initializer_list<Row> rows) {
+    waitFor(
+        [&] {
+            if (send(list, LVM_GETITEMCOUNT) != static_cast<LRESULT>(rows.size())) return false;
+            int i = 0;
+            for (Row row : rows)
+                if (send(list, LVM_GETITEMSTATE, i++, LVIS_STATEIMAGEMASK) != INDEXTOSTATEIMAGEMASK(row))
+                    return false;
+            return true;
+        },
+        "visible native rows or group positions do not match the requested action");
 }
 
-void checkDeletionAndUndo(HWND window, HWND list) {
-    HWND input = control(window, kInput), undo = control(window, kUndo);
-    require(count(list) == 2 && checked(list, 0), "restart did not restore tasks and checked state");
-    tabTo(window, list);
+void selectRow(HWND list, int row) {
     pressKey(list, VK_HOME);
-    waitFor([&] { return selected(list) == 0; }, "Home did not select the first task");
-    pressKey(list, VK_DELETE);
-    waitFor([&] { return count(list) == 1; }, "Delete did not remove the selected task");
-    require(!checked(list, 0) && selected(list) == 0 && focusedControl(window) == list,
-            "deleting a row did not keep the adjacent row selected and focused");
-    require(IsWindowVisible(undo) && IsWindowEnabled(undo), "the Undo button is unavailable after deletion");
-    {
-        ControlModifier ctrl(list);
-        pressKey(list, 'Z');
-        waitFor([&] { return count(list) == 2; }, "Ctrl+Z did not restore the deleted task");
+    waitFor([&] { return selected(list) == 0; }, "Home did not select the first row");
+    for (int next = 1; next <= row; ++next) {
+        pressKey(list, VK_DOWN);
+        waitFor([&] { return selected(list) == next; }, "Down did not select the requested row");
     }
-    require(checked(list, 0), "Undo lost the task's original order or completed state");
-
-    pressKey(list, VK_END);
-    waitFor([&] { return selected(list) == 1; }, "End did not select the last task");
-    send(control(window, kDelete), BM_CLICK);
-    require(count(list) == 1 && selected(list) == 0, "Delete button did not select the remaining task");
-    pressKey(list, VK_DELETE);
-    waitFor([&] { return count(list) == 0 && focusedControl(window) == input; },
-            "deleting the last task did not return focus to the entry");
-    send(undo, BM_CLICK);
-    require(count(list) == 1 && checked(list, 0), "Undo button did not restore the last task");
 }
 
-void run(const fs::path& exe) {
+// Resolve a displayed index to the actual persisted task through the operation
+// being tested. Read only our temporary database, closing the statement before
+// the next UI interaction so the application can write normally.
+int taskState(const fs::path &file, const wchar_t *title) {
+    sqlite3 *raw = nullptr;
+    const int opened = sqlite3_open_v2(file.u8string().c_str(), &raw, SQLITE_OPEN_READONLY, nullptr);
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw, sqlite3_close);
+    require(opened == SQLITE_OK, "cannot read the isolated task database");
+    sqlite3_stmt *query = nullptr;
+    require(sqlite3_prepare_v2(db.get(), "SELECT done FROM tasks WHERE title=?1", -1, &query, nullptr) ==
+                SQLITE_OK,
+            "cannot inspect a saved task");
+    std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> statement(query, sqlite3_finalize);
+    require(sqlite3_bind_text16(query, 1, title, -1, SQLITE_STATIC) == SQLITE_OK, "cannot bind task title");
+    const int rc = sqlite3_step(query);
+    require(rc == SQLITE_ROW || rc == SQLITE_DONE, "could not read saved task state");
+    return rc == SQLITE_ROW ? sqlite3_column_int(query, 0) : -1;
+}
+
+POINT rowPoint(HWND list, int row) {
+    RECT r{};
+    GetClientRect(list, &r);
+    const auto page = send(list, LVM_GETCOUNTPERPAGE);
+    require(page > 0, "task list has no visible rows");
+    // Regressions below use at most four rows. Estimate the center of the row
+    // from the native viewport; two adjacent half-row margins absorb the remainder.
+    return {MulDiv(30, GetDpiForWindow(list), 96), LONG((2 * row + 1) * r.bottom / (2 * page))};
+}
+
+void clickRow(HWND list, int row) {
+    const auto p = rowPoint(list, row);
+    const LPARAM location = MAKELPARAM(p.x, p.y);
+    send(list, WM_LBUTTONDOWN, MK_LBUTTON, location);
+    send(list, WM_LBUTTONUP, 0, location);
+}
+
+void expectModeMenu(HWND target, POINT p, int expected) {
+    HWND popup = menu_test::open(target, p);
+    require(popup != nullptr, "right-click on empty widget space did not open a popup");
+    int mode = menu_test::checkedMode(popup);
+    if (mode == menu_test::unknownMode) {
+        // Wine can expose the popup HWND without its entries. Select a different
+        // mode through that exact popup and check the resulting real window style.
+        const HWND root = GetAncestor(target, GA_ROOT);
+        const int choice = expected == 2 ? 0 : 2;
+        menu_test::pressMenuKey(popup, VK_HOME);
+        for (int i = 0; i < choice; ++i)
+            menu_test::pressMenuKey(popup, VK_DOWN);
+        menu_test::pressMenuKey(popup, VK_RETURN);
+        require(menu_test::waitClosed(GetWindowThreadProcessId(root, nullptr), 2500),
+                "context menu did not close");
+        waitFor([&] { return bool(GetWindowLongPtrW(root, GWL_EXSTYLE) & WS_EX_TOPMOST) == (choice == 2); },
+                "blank area opened a popup unrelated to window modes");
+        selectWindowMode(root, expected);
+        waitFor([&] { return bool(GetWindowLongPtrW(root, GWL_EXSTYLE) & WS_EX_TOPMOST) == (expected == 2); },
+                "could not restore window mode after checking popup");
+        return;
+    }
+    menu_test::dismiss(popup);
+    require(mode == expected, "native popup did not mark the current window mode");
+}
+
+void checkModes(HWND root, HWND list, HWND input) {
+    const UINT dpi = GetDpiForWindow(root);
+    const POINT strip{MulDiv(20, dpi, 96), MulDiv(12, dpi, 96)};
+    RECT bounds{};
+    GetClientRect(list, &bounds);
+    const POINT emptyList{bounds.right / 2, bounds.bottom - 6};
+    selectWindowMode(root, 0);
+    waitFor(
+        [&] { return !GetWindow(root, GW_OWNER) && !(GetWindowLongPtrW(root, GWL_EXSTYLE) & WS_EX_TOPMOST); },
+        "ordinary mode did not restore the unowned non-topmost window");
+    expectModeMenu(root, strip, 0);
+    expectModeMenu(list, emptyList, 0);
+    HWND taskPopup = menu_test::open(list, rowPoint(list, 0), 300);
+    if (taskPopup) {
+        int mode = menu_test::checkedMode(taskPopup);
+        menu_test::dismiss(taskPopup);
+        require(mode == -1, "right-click on a task opened an unexpected menu");
+    }
+    send(input, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"编辑菜单"));
+    send(input, EM_SETSEL, 0, 0);
+    HWND editorPopup = menu_test::open(input, {4, 4});
+    require(editorPopup != nullptr, "right-click on the native edit did not open a menu");
+    bool editMenu = menu_test::isEditMenu(editorPopup);
+    if (!editMenu && menu_test::checkedMode(editorPopup) == menu_test::unknownMode) {
+        // The standard Wine edit menu ends with Select All. Observe the actual EDIT selection.
+        menu_test::pressMenuKey(editorPopup, VK_END);
+        menu_test::pressMenuKey(editorPopup, VK_RETURN);
+        require(menu_test::waitClosed(GetWindowThreadProcessId(root, nullptr), 2500),
+                "edit popup failed to close");
+        waitFor(
+            [&] {
+                const auto range = send(input, EM_GETSEL);
+                return LOWORD(range) == 0 && HIWORD(range) == 4;
+            },
+            "native edit menu did not select its text");
+        editMenu = true;
+    } else {
+        menu_test::dismiss(editorPopup);
+    }
+    send(input, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L""));
+    require(editMenu, "native edit context menu was replaced");
+
+    selectWindowMode(root, 2);
+    waitFor([&] { return (GetWindowLongPtrW(root, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0; },
+            "topmost mode did not raise the window");
+    expectModeMenu(list, emptyList, 2);
+    selectWindowMode(root, 1);
+    HWND popup = menu_test::open(root, strip);
+    require(popup != nullptr, "could not inspect the result of desktop embedding");
+    int mode = menu_test::checkedMode(popup);
+    menu_test::dismiss(popup);
+    const bool top = (GetWindowLongPtrW(root, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+    if (GetWindow(root, GW_OWNER))
+        require(!top && (mode == 1 || mode == menu_test::unknownMode),
+                "desktop owner and mode selection disagree");
+    else
+        require(top && (mode == 2 || mode == menu_test::unknownMode),
+                "failed desktop embedding did not retain topmost mode");
+    selectWindowMode(root, 0);
+    waitFor(
+        [&] { return !GetWindow(root, GW_OWNER) && !(GetWindowLongPtrW(root, GWL_EXSTYLE) & WS_EX_TOPMOST); },
+        "could not restore ordinary window mode");
+}
+
+void run(const fs::path &exe) {
     TestDirectory data;
     require(SetEnvironmentVariableW(L"DESKTOP_TODO_TEST_DATA_DIR", data.path.c_str()) != FALSE,
             "could not set the test database directory");
-
+    const auto file = data.path / L"tasks.sqlite3";
     for (int launch = 1; launch <= 3; ++launch) {
         TestProcess app(exe);
         app.waitForWindow();
-        // If the binary does not implement isolation, stop before issuing any edit.
-        require(fs::is_regular_file(data.path / "tasks.sqlite3"), "application did not use the temporary database");
-        HWND list = control(app.window, kList);
+        require(fs::is_regular_file(file), "application did not use the temporary database");
+        const HWND list = control(app.window, kList), input = control(app.window, kInput);
         if (launch == 1) {
-            HWND input = control(app.window, kInput);
-            HWND add = control(app.window, kAdd);
-            require(send(list, LVM_GETITEMCOUNT) == 0, "new database is not empty");
-            const auto type = [&](const wchar_t* title) {
+            expectRows(list, {});
+            const auto enter = [&](const wchar_t *title, bool keyboard) {
                 send(input, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(title));
+                if (keyboard)
+                    pressKey(input, VK_RETURN);
+                else
+                    send(control(app.window, kAdd), BM_CLICK);
             };
-            type(L"   ");
-            send(add, BM_CLICK);
-            require(send(list, LVM_GETITEMCOUNT) == 0, "blank task was accepted");
-            type(L"交付检查 '中文'");
-            send(add, BM_CLICK);
-            require(send(list, LVM_GETITEMCOUNT) == 1, "Add button did not append a task");
-            type(L"保存到下次");
-            pressKey(input, VK_RETURN);
-            waitFor([&] { return count(list) == 2; }, "Enter did not append a second task");
-            require(focusedControl(app.window) == input, "adding a task did not keep the input focused");
+            enter(L"   ", false);
+            expectRows(list, {});
+            enter(alpha, false);
+            expectRows(list, {Pending});
+            enter(bravo, true);
+            expectRows(list, {Pending, Pending});
+            enter(charlie, false);
+            expectRows(list, {Pending, Pending, Pending});
+            require(focusedControl(app.window) == input, "adding tasks lost edit focus");
             tabTo(app.window, list);
-            pressKey(list, VK_HOME);
+            // A fast second hit lands at the same physical checkbox after the completed
+            // task moves away. It must not complete the next task that moved up.
+            const POINT check = rowPoint(list, 1);
+            const LPARAM checkAt = MAKELPARAM(check.x, check.y);
+            clickRow(list, 1);
+            expectRows(list, {Pending, Pending, Heading});
+            send(list, WM_LBUTTONDBLCLK, MK_LBUTTON, checkAt);
+            send(list, WM_LBUTTONUP, 0, checkAt);
+            selectRow(list, 0); // A queued navigation key lets pending list notifications finish.
+            require(taskState(file, bravo) == 1 && taskState(file, charlie) == 0,
+                    "double-click completed the task that moved into the original row");
+            expectRows(list, {Pending, Pending, Heading});
+            selectRow(list, 1);
             pressKey(list, VK_SPACE);
-            waitFor([&] { return checked(list, 0); }, "Space did not mark the first task complete");
-            checkModes(app.window);
+            expectRows(list, {Pending, Heading});
+            require(taskState(file, charlie) == 1, "filtered list no longer maps to the original task");
+            selectRow(list, 1);
+            pressKey(list, VK_RETURN);
+            expectRows(list, {Pending, Heading, Completed, Completed});
+            checkModes(app.window, list, input);
         } else if (launch == 2) {
-            checkDeletionAndUndo(app.window, list);
+            expectRows(list, {Pending, Heading, Completed, Completed});
+            tabTo(app.window, list);
+            selectRow(list, 2);
+            pressKey(list, VK_SPACE);
+            expectRows(list, {Pending, Pending, Heading, Completed});
+            require(taskState(file, bravo) == 0 && taskState(file, charlie) == 1,
+                    "expanded completion order was not stable by task ID");
+            selectRow(list, 1);
+            pressKey(list, VK_DELETE);
+            expectRows(list, {Pending, Heading, Completed});
+            require(taskState(file, bravo) == -1 && taskState(file, alpha) == 0,
+                    "Delete removed the wrong pending task");
+            require(focusedControl(app.window) == list && selected(list) >= 0,
+                    "Delete lost adjacent selection or focus");
+            HWND undo = control(app.window, kUndo);
+            require(IsWindowVisible(undo) && IsWindowEnabled(undo), "Undo button is unavailable");
+            {
+                ControlModifier modifier(list);
+                pressKey(list, 'Z');
+                expectRows(list, {Pending, Pending, Heading, Completed});
+            }
+            require(taskState(file, bravo) == 0, "Ctrl+Z failed to restore pending task");
+            selectRow(list, 0);
+            pressKey(list, VK_SPACE);
+            expectRows(list, {Pending, Heading, Completed, Completed});
+            selectRow(list, 2);
+            send(control(app.window, kDelete), BM_CLICK);
+            expectRows(list, {Pending, Heading, Completed});
+            require(taskState(file, alpha) == -1 && taskState(file, charlie) == 1,
+                    "completed task sort ignored original ID");
+            send(undo, BM_CLICK);
+            expectRows(list, {Pending, Heading, Completed, Completed});
+            require(taskState(file, alpha) == 1, "Undo lost a completed task's saved state");
+            clickRow(list, 1);
+            expectRows(list, {Pending, Heading});
         } else {
-            require(count(list) == 1 && checked(list, 0), "undo did not survive an application restart");
+            expectRows(list, {Pending, Heading});
+            require(taskState(file, alpha) == 1 && taskState(file, bravo) == 0 && taskState(file, charlie) == 1,
+                    "persisted tasks do not match restored group");
+            tabTo(app.window, list);
+            selectRow(list, 1);
+            pressKey(list, VK_SPACE);
+            expectRows(list, {Pending, Heading, Completed, Completed});
+            selectRow(list, 0);
+            pressKey(list, VK_SPACE);
+            expectRows(list, {Heading, Completed, Completed, Completed});
+            selectRow(list, 0);
+            require(!IsWindowEnabled(control(app.window, kDelete)), "group heading can be deleted");
+            pressKey(list, VK_DELETE);
+            for (int i = 3; i > 0; --i) {
+                selectRow(list, i);
+                pressKey(list, VK_DELETE);
+                waitFor([&] { return count(list) == (i == 1 ? 0 : i); },
+                        "could not delete the final completed items");
+            }
+            require(focusedControl(app.window) == input, "deleting every task did not focus the input");
+            send(control(app.window, kUndo), BM_CLICK);
+            expectRows(list, {Heading, Completed});
+            require(taskState(file, alpha) == 1, "undo after deleting the last task restored the wrong item");
         }
         send(control(app.window, kClose), BM_CLICK);
         app.assertCleanExit();
     }
 }
-}  // namespace
+} // namespace
 
-int wmain(int argc, wchar_t** argv) {
+int wmain(int argc, wchar_t **argv) {
     try {
         require(argc == 2, "usage: desktop_todo_ui_smoke.exe <path to DesktopTodo.exe>");
         run(fs::absolute(argv[1]));
         std::cout << "Passed keyboard entry, focus, check, delete, undo, persistence, mode menu and exit.\n";
         return 0;
-    } catch (const std::exception& error) {
+    } catch (const std::exception &error) {
         std::cerr << "UI smoke test failed: " << error.what() << '\n';
         return 1;
     }

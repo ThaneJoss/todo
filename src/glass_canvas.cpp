@@ -74,52 +74,82 @@ float reflectionBand(float distance, float halfWidth) {
     return envelope * envelope;
 }
 
-// Source-over on the existing BGRA premultiplied substrate. In particular,
-// lighting an already transparent edge must not make the entire pixel opaque.
-void glaze(BYTE* pixel, float amount, COLORREF source) {
+void attenuate(BYTE* pixel, float amount) {
     const int a = static_cast<int>(std::clamp(amount, 0.f, 1.f) * 255.f + .5f);
     if (!a) return;
     const int rest = 255 - a;
-    pixel[0] = static_cast<BYTE>((GetBValue(source) * a + pixel[0] * rest + 127) / 255);
-    pixel[1] = static_cast<BYTE>((GetGValue(source) * a + pixel[1] * rest + 127) / 255);
-    pixel[2] = static_cast<BYTE>((GetRValue(source) * a + pixel[2] * rest + 127) / 255);
+    pixel[0] = static_cast<BYTE>((pixel[0] * rest + 127) / 255);
+    pixel[1] = static_cast<BYTE>((pixel[1] * rest + 127) / 255);
+    pixel[2] = static_cast<BYTE>((pixel[2] * rest + 127) / 255);
     pixel[3] = static_cast<BYTE>(a + (pixel[3] * rest + 127) / 255);
 }
 
-// Fill only part of the transmission behind the existing paint. Unfilled
-// coverage is still composed by Windows against the actual window stack.
-void refract(BYTE* pixel, const BackdropSampler& source, float screenX, float screenY, float nx, float ny,
-             float depthFraction, float bezelPixels, float cover) {
+// Source a reflected ray from the local environment as well as the refracted
+// ray. A constant backdrop has no color gradient, so both leave the DIB alone.
+void shadeBevel(BYTE* pixel, const BackdropSampler& source, bool exteriorOnly, PointF screen, PointF normal,
+                PointF light, float toward, float depthFraction, float bezelPixels, float cover) {
     const float sinI = std::clamp(1.f - depthFraction, 0.f, .99f);
-    if (sinI < .08f) return;
+    if (sinI < .08f || pixel[3] == 255) return;
     constexpr float airToGlass = 1.f / 1.47f;
     const float sinT = airToGlass * sinI;
     const float cosI = std::sqrt(1.f - sinI * sinI);
     const float cosT = std::sqrt(1.f - sinT * sinT);
     const float offset = 1.45f * bezelPixels * (sinI * cosT - cosI * sinT) / (cosI * cosT + sinI * sinT);
-    const int a = static_cast<int>((255 - pixel[3]) * .92f * sinI * cover + .5f);
-    if (!a) return;
-    COLORREF sample{};
-    // An icon or an unknown surface can cover either end of the ray.
-    if (!source.sample(source.context, screenX, screenY, sample)) return;
-    if (!source.sample(source.context, screenX - nx * offset, screenY - ny * offset, sample)) return;
-    pixel[0] += static_cast<BYTE>((GetBValue(sample) * a + 127) / 255);
-    pixel[1] += static_cast<BYTE>((GetGValue(sample) * a + 127) / 255);
-    pixel[2] += static_cast<BYTE>((GetRValue(sample) * a + 127) / 255);
+    // The projected reflection direction is the incoming light mirrored
+    // about the local normal. Fresnel reflection grows at grazing incidence.
+    const float grazing = 1.f - cosI;
+    const float fresnel = .036f + .964f * grazing * grazing * grazing * grazing * grazing;
+    const float lit = std::max(toward, 0.f);
+    const float reflectedFraction = fresnel * (.12f + .88f * lit * lit);
+    const float reach = bezelPixels * (.35f + .65f * sinI);
+    const PointF reflectedDirection(2.f * toward * normal.X - light.X, 2.f * toward * normal.Y - light.Y);
+    COLORREF incident{}, bent{}, reflected{};
+    if (exteriorOnly) {
+        // Adjacent desktop pixels can illuminate the shell. They cannot
+        // identify the content underneath an inner panel or the whole window.
+        const float tangent = -normal.Y * reflectedDirection.X + normal.X * reflectedDirection.Y;
+        if (!source.outside(source.context, screen.X, screen.Y, normal.X, normal.Y, 0, incident) ||
+            !source.outside(source.context, screen.X, screen.Y, normal.X, normal.Y, offset, bent))
+            return;
+        if (!source.outside(source.context, screen.X - normal.Y * reach * tangent,
+                            screen.Y + normal.X * reach * tangent, normal.X, normal.Y, reach, reflected))
+            reflected = bent;
+    } else {
+        if (!source.sample(source.context, screen.X, screen.Y, incident) ||
+            !source.sample(source.context, screen.X - normal.X * offset, screen.Y - normal.Y * offset, bent))
+            return;
+        if (!source.sample(source.context, screen.X + reflectedDirection.X * reach,
+                           screen.Y + reflectedDirection.Y * reach, reflected))
+            reflected = bent;
+    }
+
+    // Mix measured colors, using the local RGB difference to retain live
+    // transmission on flat areas and suppress sampling noise below one level.
+    float transmission = cover * (exteriorOnly ? .53f : .94f) * sinI;
+    const auto mix = [&](int bentChannel, int reflectedChannel) {
+        return bentChannel + (reflectedChannel - bentChannel) * reflectedFraction;
+    };
+    const float r = mix(GetRValue(bent), GetRValue(reflected));
+    const float g = mix(GetGValue(bent), GetGValue(reflected));
+    const float b = mix(GetBValue(bent), GetBValue(reflected));
+    const float variation = std::max({std::abs(r - GetRValue(incident)), std::abs(g - GetGValue(incident)),
+                                      std::abs(b - GetBValue(incident))});
+    transmission *= std::clamp(variation / 16.f, 0.f, 1.f);
+    const int a = static_cast<int>((255 - pixel[3]) * transmission + .5f);
+    pixel[0] += static_cast<BYTE>(b * a / 255.f + .5f);
+    pixel[1] += static_cast<BYTE>(g * a / 255.f + .5f);
+    pixel[2] += static_cast<BYTE>(r * a / 255.f + .5f);
     pixel[3] += static_cast<BYTE>(a);
 }
 
-// Light on the bevel changes with the normal and its position relative to
-// the cursor. Only a narrow perimeter needs shading; the center stays clear.
 void lensEdges(BYTE* pixels, int w, int h, RectF box, float radius, float scale, Light light, bool outer,
-               bool focused, const Theme& t, const BackdropSampler& source, POINT origin) {
+               const Theme& t, const BackdropSampler& source, POINT origin) {
     if (box.Width < 2 || box.Height < 2) return;
     radius = std::min({radius, box.Width / 2, box.Height / 2});
     const float halfW = box.Width / 2, halfH = box.Height / 2;
     const float inv = 1.f / scale;
     const float depth = outer ? 7.5f : 5.7f;
-    const float lightX = -.64f + .77f * (light.x - .24f);
-    const float lightY = -.88f + .72f * (light.y - .12f);
+    const float lightX = 1.6f * (light.x - .5f), lightY = 1.6f * (light.y - .5f);
     const float x0 = box.X, x1 = box.GetRight(), y0 = box.Y, y1 = box.GetBottom();
     const int left = std::max(0, static_cast<int>(std::floor((x0 - 1.f) * scale)));
     const int right = std::min(w, static_cast<int>(std::ceil((x1 + 1.f) * scale)));
@@ -141,7 +171,7 @@ void lensEdges(BYTE* pixels, int w, int h, RectF box, float radius, float scale,
             const float vx = std::max(0.f, qx), vy = std::max(0.f, qy);
             const float length = std::sqrt(vx * vx + vy * vy);
             const float d = radius - length - std::min(std::max(qx, qy), 0.f);
-            if (d < -0.8f || d > depth + .5f) continue;
+            if (d < 0.f || d >= depth) continue;
             float nx = length > 0 ? vx / length : (qx > qy ? 1.f : 0.f);
             float ny = length > 0 ? vy / length : (qx > qy ? 0.f : 1.f);
             if (cx < 0) nx = -nx;
@@ -150,21 +180,17 @@ void lensEdges(BYTE* pixels, int w, int h, RectF box, float radius, float scale,
             // too, like light from a nearby broad source rather than a spot.
             const float lx = lightX - .52f * cx / box.Width, ly = lightY - .52f * cy / box.Height;
             const float lightLength = std::max(.025f, std::sqrt(lx * lx + ly * ly));
-            const float toward = std::clamp((nx * lx + ny * ly) / lightLength, -1.f, 1.f);
-            const float facing = std::max(0.f, toward), away = std::max(0.f, -toward);
+            const PointF direction(lx / lightLength, ly / lightLength);
+            const float toward = std::clamp(nx * direction.X + ny * direction.Y, -1.f, 1.f);
             BYTE* pixel = pixels + (static_cast<size_t>(y) * w + x) * 4;
-            const float cover = std::clamp((d + .78f) * scale, 0.f, 1.f);
-            if (source.sample && t.backdrop && d >= 0.f && d < depth)
-                refract(pixel, source, origin.x + x + .5f, origin.y + y + .5f, nx, ny, d / depth, depth * scale,
-                        cover);
-            const float rim = reflectionBand(d - .44f, .9f + .25f * inv);
-            const float hollow = reflectionBand(d - depth * .29f, depth * .31f);
-            const float inner = reflectionBand(d - depth * (.54f + .10f * away), depth * .33f);
-            const float specular = facing * facing * facing * facing, counter = away * away * away * away;
-            glaze(pixel, cover * (.12f + .28f * away) * hollow, RGB(8, 20, 25));
-            glaze(pixel, cover * (.025f + .30f * counter) * inner, RGB(232, 249, 254));
-            glaze(pixel, cover * (.11f + .84f * specular + .24f * counter) * rim, RGB(250, 255, 255));
-            if (focused) glaze(pixel, cover * .90f * reflectionBand(d - .66f, 1.03f), t.accent);
+            const float cover = std::clamp((d + .5f) * scale, 0.f, 1.f);
+            const float hollow = reflectionBand(d - .32f * depth, .52f * depth);
+            // Neutral absorption at the inside of the curve. Unknown content
+            // remains live-composited and never gets an invented specular line.
+            attenuate(pixel, cover * (.022f + .022f * std::max(0.f, -toward)) * hollow);
+            if (t.backdrop && (source.sample || (outer && source.outside)))
+                shadeBevel(pixel, source, !source.sample, PointF(origin.x + x + .5f, origin.y + y + .5f),
+                           PointF(nx, ny), direction, toward, d / depth, depth * scale, cover);
         }
     }
 }
@@ -205,10 +231,6 @@ void card(Graphics& g, const RectF& box, float radius, const Theme& t, bool comp
         g.DrawPath(&line, &outline);
         return;
     }
-    GraphicsPath shadow;
-    roundedPath(shadow, RectF(box.X, box.Y + 1.3f, box.Width, box.Height), radius);
-    Pen contact(t.dark ? Color(69, 0, 5, 9) : Color(47, 22, 44, 50), 2.0f);
-    g.DrawPath(&contact, &shadow);
     const COLORREF tint = composer ? t.field : t.panel;
     const BYTE facingLight = composer ? 64 : 39;
     const BYTE awayFromLight = composer ? 50 : 25;
@@ -217,21 +239,13 @@ void card(Graphics& g, const RectF& box, float radius, const Theme& t, bool comp
                               color(tint, t.backdrop ? awayFromLight : 255));
     glass.SetWrapMode(WrapModeTileFlipXY);
     g.FillPath(&glass, &outline);
-}
-
-void progressTrack(Graphics& g, RectF r, float value, const Theme& t) {
-    if (r.Width < 1 || r.Height < 1) return;
-    GraphicsPath path;
-    roundedPath(path, r, r.Height / 2);
-    SolidBrush track(color(t.highContrast ? t.edge : t.selected));
-    g.FillPath(&track, &path);
-    value = std::clamp(value, 0.0f, 1.0f);
-    if (value <= 0) return;
-    r.Width *= value;
-    GraphicsPath amount;
-    roundedPath(amount, r, r.Height / 2);
-    SolidBrush fill(color(t.accent));
-    g.FillPath(&fill, &amount);
+    if (focused) {
+        Pen focus(color(t.accent, 230), 2.f);
+        focus.SetStartCap(LineCapRound);
+        focus.SetEndCap(LineCapRound);
+        const float x = box.X + std::min(14.f, box.Width * .2f), y = box.GetBottom() - 4.f;
+        g.DrawLine(&focus, x, y, x + std::min(22.f, box.Width * .45f), y);
+    }
 }
 } // namespace
 
@@ -266,20 +280,10 @@ void paint(BYTE* pixels, int width, int height, int dpi, const Theme& t, const L
         g.Flush(FlushIntentionSync);
     }
     if (!t.highContrast) {
-        lensEdges(pixels, width, height, RectF(1, 1, w - 2, h - 2), 21, scale, light, true, false, t, source,
-                  origin);
-        lensEdges(pixels, width, height, list, 18, scale, light, false, false, t, source, origin);
-        lensEdges(pixels, width, height, composer, 20, scale, light, false, inputFocused, t, source, origin);
+        lensEdges(pixels, width, height, RectF(1, 1, w - 2, h - 2), 21, scale, light, true, t, source, origin);
+        lensEdges(pixels, width, height, list, 18, scale, light, false, t, source, origin);
+        lensEdges(pixels, width, height, composer, 20, scale, light, false, t, source, origin);
     }
 }
 
-void paintProgress(BYTE* pixels, int width, int height, int stride, RECT track, const Theme& t,
-                   float progress) {
-    Bitmap bitmap(width, height, stride, PixelFormat32bppPARGB, pixels);
-    Graphics g(&bitmap);
-    g.SetPageUnit(UnitPixel);
-    g.SetSmoothingMode(SmoothingModeAntiAlias);
-    progressTrack(g, logical(track, 1.0f), progress, t);
-    g.Flush(FlushIntentionSync);
-}
 } // namespace glass

@@ -174,15 +174,14 @@ void clickOwnedWindow(HWND root, POINT point) {
     require(SendInput(2, events, sizeof(INPUT)) == 2, "could not click the test window");
 }
 
-void checkActivation(HWND widget, HWND other, HWND list, POINT origin, RECT edit, RECT rows,
+void checkActivation(HWND widget, HWND other, HWND list, POINT origin, RECT edit, RECT rows, RECT dragBand,
                      const fs::path &output) {
-    constexpr int left = 64, top = 44;
     RECT peer{};
     GetWindowRect(other, &peer);
     const POINT peerClick{(peer.left + peer.right) / 2, (peer.top + peer.bottom) / 2};
     const POINT listClick{origin.x + (rows.left + rows.right) / 2, origin.y + rows.bottom - 12};
     const POINT parked{origin.x + 40, origin.y + 20};
-    const Region regions[] = {{"empty header", {left + 162, top + 68, left + 238, top + 98}},
+    const Region regions[] = {{"empty drag band", dragBand},
                               {"empty list", fraction(rows, .22, .71, .77, .83)},
                               {"entry material", fraction(edit, .55, .24, .86, .75)}};
     // Keep the EDIT unfocused, with no selected row, across both foreground states.
@@ -244,6 +243,88 @@ void mouseEvent(DWORD flags, DWORD amount = 0) {
     require(SendInput(1, &event, sizeof(event)) == 1, "could not send a physical mouse event");
 }
 
+void checkPointerActions(HWND widget, HWND list, HWND edit) {
+    const UINT dpi = GetDpiForWindow(widget);
+    POINT strip{MulDiv(20, dpi, 96), MulDiv(12, dpi, 96)};
+    ClientToScreen(widget, &strip);
+    require(GetAncestor(WindowFromPoint(strip), GA_ROOT) == widget &&
+                send(widget, WM_NCHITTEST, 0, MAKELPARAM(strip.x, strip.y)) == HTCAPTION,
+            "empty strip is not a draggable nonclient area");
+    const auto rightClick = [&](POINT screen, HWND target) {
+        require(WindowFromPoint(screen) == target, "right-click would miss its intended control");
+        require(SetCursorPos(screen.x, screen.y), "could not position the test mouse");
+        mouseEvent(primaryButton(true) == MOUSEEVENTF_LEFTDOWN ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN);
+        mouseEvent(primaryButton(false) == MOUSEEVENTF_LEFTUP ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP);
+    };
+    // Only an actual click exercises WM_NCRBUTTONDOWN/UP on HTCAPTION. A posted
+    // client-area right-click would miss regressions in default caption tracking.
+    rightClick(strip, widget);
+    HWND popup = menu_test::waitPopup(widget);
+    menu_test::chooseMode(popup, 0);
+    waitFor([&] { return !(GetWindowLongPtrW(widget, GWL_EXSTYLE) & WS_EX_TOPMOST); },
+            "a physical right-click on the drag strip did not select ordinary mode");
+    RECT viewport{};
+    GetClientRect(list, &viewport);
+    POINT blank{viewport.right / 2, viewport.bottom - 8};
+    ClientToScreen(list, &blank);
+    rightClick(blank, list);
+    popup = menu_test::waitPopup(list);
+    menu_test::chooseMode(popup, 2);
+    waitFor([&] { return (GetWindowLongPtrW(widget, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0; },
+            "a physical right-click on blank list space did not select topmost mode");
+    POINT row{MulDiv(75, dpi, 96), MulDiv(18, dpi, 96)};
+    ClientToScreen(list, &row);
+    rightClick(row, list);
+    popup = menu_test::waitPopup(list, 350);
+    if (popup) {
+        int mode = menu_test::checkedMode(popup);
+        menu_test::dismiss(popup);
+        require(mode == -1, "a physical right-click on a task opened the window mode menu");
+    }
+    send(edit, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"编辑菜单"));
+    send(edit, EM_SETSEL, 0, 0);
+    POINT entry{6, 6};
+    ClientToScreen(edit, &entry);
+    rightClick(entry, edit);
+    popup = menu_test::waitPopup(edit);
+    require(popup, "a physical right-click did not open the edit menu");
+    if (menu_test::isEditMenu(popup))
+        menu_test::dismiss(popup);
+    else {
+        require(menu_test::checkedMode(popup) == menu_test::unknownMode, "edit menu was replaced");
+        menu_test::pressMenuKey(popup, VK_END);
+        menu_test::pressMenuKey(popup, VK_RETURN);
+        waitFor(
+            [&] {
+                const auto selected = send(edit, EM_GETSEL);
+                return LOWORD(selected) == 0 && HIWORD(selected) == 4;
+            },
+            "Select All from the real edit menu failed");
+    }
+    send(edit, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L""));
+    // Move the same top-level widget using a real nonclient drag, then restore it
+    // to the original fixture position for the independent scrollbar measurement.
+    RECT original{};
+    GetWindowRect(widget, &original);
+    require(SetCursorPos(strip.x, strip.y), "could not position the drag");
+    mouseEvent(primaryButton(true));
+    for (int i = 1; i <= 6; ++i) {
+        SetCursorPos(strip.x + 5 * i, strip.y + 3 * i);
+        pump(35);
+    }
+    mouseEvent(primaryButton(false));
+    waitFor(
+        [&] {
+            RECT r{};
+            GetWindowRect(widget, &r);
+            return std::abs(r.left - original.left - 30) <= 2 && std::abs(r.top - original.top - 18) <= 2;
+        },
+        "the blank strip did not move the window under a real drag");
+    SetWindowPos(widget, nullptr, original.left, original.top, 0, 0,
+                 SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE);
+    std::cout << "Physical empty-strip/list menus, edit menu, task hit test and drag passed." << std::endl;
+}
+
 SCROLLBARINFO verticalBar(HWND list) {
     SCROLLBARINFO bar{sizeof(bar)};
     if (GetScrollBarInfo(list, OBJID_VSCROLL, &bar) &&
@@ -284,8 +365,9 @@ void checkScrolling(HWND widget, HWND list, POINT origin, const fs::path &output
     const POINT viewport{origin.x + (listRect.left + listRect.right) / 2,
                          origin.y + (listRect.top + listRect.bottom) / 2};
     const POINT parked{origin.x + 40, origin.y + 20};
-    // A click on the draggable title restores focus without selecting a list row.
-    clickOwnedWindow(widget, {origin.x + 64 + 169, origin.y + 44 + 84});
+    POINT dragPoint{MulDiv(20, GetDpiForWindow(widget), 96), MulDiv(12, GetDpiForWindow(widget), 96)};
+    ClientToScreen(widget, &dragPoint);
+    clickOwnedWindow(widget, dragPoint);
     pump(150);
     send(list, LVM_ENSUREVISIBLE, 0, FALSE);
     waitFor([&] { return send(list, LVM_GETTOPINDEX) == 0; }, "could not reach the first task");
@@ -445,10 +527,7 @@ int run(const fs::path &exe, const fs::path &output) {
     TestProcess app(exe);
     app.waitForWindow();
     require(fs::is_regular_file(data.path / "tasks.sqlite3"), "app did not use temporary database");
-    HWND mode = control(app.window, 105);
-    wchar_t label[80]{};
-    send(mode, WM_GETTEXT, 80, reinterpret_cast<LPARAM>(label));
-    if (!wcsstr(label, L"置顶")) selectWindowMode(mode, 2);
+    selectWindowMode(app.window, 2);
     waitFor([&] { return (GetWindowLongW(app.window, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0; },
             "widget did not enter always-on-top mode");
     HWND input = control(app.window, 101), list = control(app.window, 103);
@@ -462,11 +541,18 @@ int run(const fs::path &exe, const fs::path &output) {
             "cannot place widget");
     SetForegroundWindow(app.window);
     const RECT editRect = relativeControl(input, origin), listRect = relativeControl(list, origin);
+    // The blank draggable strip ends where the real list starts. Use its center,
+    // away from the resize edge and from action buttons at the right.
+    POINT clientOrigin{};
+    ClientToScreen(app.window, &clientOrigin);
+    const RECT strip{clientOrigin.x - origin.x, clientOrigin.y - origin.y,
+                     clientOrigin.x - origin.x + widgetWidth, listRect.top};
+    const RECT dragBand = fraction(strip, .18, .35, .43, .65);
     const RECT taskRow{listRect.left, listRect.top, listRect.right, listRect.top + 26};
     const Region regions[] = {{"background", {12, 20, 32, 37}},
                               {"positive_control", {12, 84, 32, 108}},
                               {"opaque_control", {12, 180, 32, 204}},
-                              {"title", {left + 24, top + 22, left + 156, top + 45}},
+                              {"empty drag band", dragBand},
                               {"tasks", fraction(listRect, .2, .69, .82, .84)},
                               {"task_row", fraction(taskRow, .55, .25, .85, .85)},
                               {"input", fraction(editRect, .50, .20, .90, .80)}};
@@ -557,7 +643,8 @@ int run(const fs::path &exe, const fs::path &output) {
         pass = pass && m.medianChange >= 6 && m.fraction >= .70 && m.medianRepeat <= 2;
     }
     require(pass, "some parts of the widget did not transmit the background change");
-    checkActivation(app.window, opaque.window, list, origin, editRect, listRect, output);
+    checkActivation(app.window, opaque.window, list, origin, editRect, listRect, dragBand, output);
+    checkPointerActions(app.window, list, input);
     checkScrolling(app.window, list, origin, output);
     send(control(app.window, 107), BM_CLICK);
     app.assertCleanExit();

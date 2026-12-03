@@ -91,7 +91,6 @@ private:
 struct ButtonState {
     explicit ButtonState(ButtonKind value) : kind(value) {}
     ButtonKind kind;
-    int mode = 0;
     SIZE clipped{};
     bool pointerInside = false, animate = false;
     Transition hover, press;
@@ -178,7 +177,7 @@ LRESULT CALLBACK buttonProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR 
         break;
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN:
-        if (wp == VK_RETURN || (state.kind == ButtonKind::Mode && (wp == VK_DOWN || wp == VK_F4))) {
+        if (wp == VK_RETURN) {
             if (!(lp & (1L << 30))) SendMessageW(hwnd, BM_CLICK, 0, 0);
             return 0;
         }
@@ -371,27 +370,23 @@ void render(Graphics& g, int w, int h, float scale, const Theme& t, const Button
     const float down = s.animate ? s.press.value(now) : (selected ? 1.f : 0.f);
     const float width = w / scale, height = h / scale;
     const COLORREF white = RGB(255, 255, 255);
-    COLORREF top, bottom, edge, ink;
+    COLORREF top, bottom, ink;
     if (t.highContrast) {
         const bool highlight = !disabled && (strong || over > .5f || selected);
         top = bottom = GetSysColor(highlight ? COLOR_HIGHLIGHT : COLOR_BTNFACE);
         ink = GetSysColor(disabled ? COLOR_GRAYTEXT : highlight ? COLOR_HIGHLIGHTTEXT : COLOR_BTNTEXT);
-        edge = GetSysColor(COLOR_BTNTEXT);
     } else if (strong) {
         const COLORREF base = t.dark ? RGB(48, 89, 144) : mix(t.accent, RGB(42, 69, 127), .34f);
         top = mix(base, white, .06f + .10f * over);
         bottom = mix(base, RGB(41, 56, 114), .32f + .27f * down);
-        edge = mix(base, white, .15f);
         ink = white;
     } else {
         top = mix(t.field, white, t.dark ? .05f + .08f * over : .73f);
         bottom = mix(t.field, t.selected, .15f + .48f * over + .30f * down);
-        edge = mix(t.edge, t.accent, .14f + .30f * over);
         ink = t.ink;
     }
     if (disabled && !t.highContrast) {
         top = bottom = t.field;
-        edge = t.edge;
         ink = t.muted;
     }
     {
@@ -408,20 +403,8 @@ void render(Graphics& g, int w, int h, float scale, const Theme& t, const Button
                                  color(bottom, lowerAlpha));
         g.FillPath(&fill, &shape);
         if (t.highContrast) {
-            Pen border(color(edge), 1.5f);
+            Pen border(color(GetSysColor(COLOR_BTNTEXT)), 1.5f);
             g.DrawPath(&border, &shape);
-        } else {
-            LinearGradientBrush edgeLight(PointF(0.f, 0.f), PointF(width * .30f, height),
-                                          color(mix(edge, white, .85f), strong ? 177 : 217),
-                                          color(edge, strong ? 147 : 122));
-            Pen border(&edgeLight, 1.05f);
-            g.DrawPath(&border, &shape);
-            GraphicsPath lip;
-            pill(lip, inset + 1.1f, inset + 1.1f, width - 2.f * (inset + 1.1f), height - 2.f * (inset + 1.1f));
-            LinearGradientBrush reflection(PointF(0.f, 1.f), PointF(0.f, height - 2.f),
-                                           color(white, strong ? 98 : 68), color(white, 9));
-            Pen gleam(&reflection, .8f);
-            g.DrawPath(&gleam, &lip);
         }
         if ((flags & ODS_FOCUS) && !(flags & ODS_NOFOCUSRECT) && height >= 13.f) {
             GraphicsPath focus;
@@ -443,12 +426,6 @@ void render(Graphics& g, int w, int h, float scale, const Theme& t, const Button
         } else if (s.kind == ButtonKind::Close) {
             stroke(g, pen, cx - 4.f, cy - 4.f, cx + 4.f, cy + 4.f);
             stroke(g, pen, cx + 4.f, cy - 4.f, cx - 4.f, cy + 4.f);
-        } else if (s.kind == ButtonKind::Mode) {
-            g.DrawRectangle(&pen, 12.f, cy - 3.f, 9.f, 7.f);
-            PointF back[]{{15.f, cy - 6.f}, {24.f, cy - 6.f}, {24.f, cy + 1.f}};
-            g.DrawLines(&pen, back, 3);
-            PointF chevron[]{{width - 18.f, cy - 1.5f}, {width - 14.5f, cy + 2.f}, {width - 11.f, cy - 1.5f}};
-            g.DrawLines(&pen, chevron, 3);
         } else if (s.kind == ButtonKind::Remove) {
             const float x = width >= 66.f ? 17.f : cx;
             stroke(g, pen, x - 6.f, cy - 3.5f, x + 6.f, cy - 3.5f);
@@ -459,11 +436,7 @@ void render(Graphics& g, int w, int h, float scale, const Theme& t, const Button
     }
     const wchar_t* label = nullptr;
     float left = 0.f, right = width;
-    if (s.kind == ButtonKind::Mode) {
-        label = modeLabel(s.mode);
-        left = 27.f;
-        right -= 20.f;
-    } else if (s.kind == ButtonKind::Remove && width >= 66.f) {
+    if (s.kind == ButtonKind::Remove && width >= 66.f) {
         label = L"删除";
         left = 29.f;
         right -= 7.f;
@@ -490,7 +463,7 @@ bool attachButton(HWND button, ButtonKind kind) {
         delete state;
         return false;
     }
-    if (kind == ButtonKind::Mode || kind == ButtonKind::Remove || kind == ButtonKind::Undo) {
+    if (kind == ButtonKind::Remove || kind == ButtonKind::Undo) {
         FontFamily yahei(L"Microsoft YaHei UI"), noto(L"Noto Sans CJK SC");
         const auto* family = yahei.GetLastStatus() == Ok  ? &yahei
                              : noto.GetLastStatus() == Ok ? &noto
@@ -498,7 +471,6 @@ bool attachButton(HWND button, ButtonKind kind) {
         state->labelFont = std::make_unique<Font>(family, 13.5f, FontStyleBold, UnitPixel);
     }
     clipButton(button, *state);
-    if (kind == ButtonKind::Mode) setModeLabel(button, 0);
     return true;
 }
 
@@ -607,33 +579,19 @@ bool drawButton(const DRAWITEMSTRUCT& item, WidgetSurface& surface, bool animate
     return true;
 }
 
-const wchar_t* modeLabel(int mode) {
-    if (mode == 1) return L"嵌入桌面";
-    if (mode == 2) return L"置顶";
-    return L"普通窗口";
-}
-
-void setModeLabel(HWND button, int mode) {
-    auto* state = getState(button);
-    if (!state || state->kind != ButtonKind::Mode) return;
-    state->mode = mode;
-    std::wstring name = L"窗口模式：";
-    name += modeLabel(mode);
-    SetWindowTextW(button, name.c_str());
-    InvalidateRect(button, nullptr, FALSE);
-}
-
-int chooseMode(HWND button, int mode) {
+int chooseMode(HWND owner, int mode, POINT screenPoint) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return -1;
-    for (int i = 0; i < 3; ++i) AppendMenuW(menu, MF_STRING, i + 1, modeLabel(i));
+    constexpr const wchar_t* labels[] = {L"普通窗口", L"嵌入桌面", L"置顶"};
+    for (int i = 0; i < 3; ++i) AppendMenuW(menu, MF_STRING, i + 1, labels[i]);
     CheckMenuRadioItem(menu, 1, 3, mode + 1, MF_BYCOMMAND);
-    RECT anchor{};
-    GetWindowRect(button, &anchor);
-    TPMPARAMS placement{sizeof(placement), anchor};
-    const int selected =
-        TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
-                         anchor.right, anchor.bottom, GetParent(button), &placement);
+    if (screenPoint.x == -1 && screenPoint.y == -1) {
+        screenPoint = {GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON)};
+        ClientToScreen(owner, &screenPoint);
+    }
+    const UINT align = GetSystemMetrics(SM_MENUDROPALIGNMENT) ? TPM_RIGHTALIGN : TPM_LEFTALIGN;
+    const int selected = TrackPopupMenuEx(menu, align | TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                                          screenPoint.x, screenPoint.y, owner, nullptr);
     DestroyMenu(menu);
     return selected ? selected - 1 : -1;
 }

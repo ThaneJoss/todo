@@ -14,6 +14,7 @@
 
 #include "desktop_mode.h"
 #include "desktop_wallpaper.h"
+#include "live_backdrop.h"
 #include "input_accessibility.h"
 #include "task_store.h"
 #include "window_material.h"
@@ -25,11 +26,12 @@
 namespace {
 constexpr wchar_t kName[] = L"桌面待办";
 constexpr wchar_t kClass[] = L"DesktopTodoNativeWindow";
-enum ControlId { Input = 101, Add, List, Remove, Mode, Status, Close, Undo };
+enum ControlId { Input = 101, Add, List, Remove, Close = 107, Undo };
 constexpr UINT StartDesktop = WM_APP + 1;
 constexpr UINT PresentGlass = WM_APP + 2;
 constexpr UINT RefreshBackdrop = WM_APP + 3;
-constexpr UINT_PTR ProgressTimer = 1, DateTimer = 2, CaretTimer = 3, LightTimer = 4;
+constexpr UINT RefreshRows = WM_APP + 4;
+constexpr UINT_PTR CaretTimer = 3, LightTimer = 4, BackdropTimer = 5;
 
 int effectiveDpi(HWND window) {
     using GetDpi = UINT(WINAPI*)(HWND);
@@ -107,18 +109,20 @@ private:
 
 struct Widget {
     InputAccessibleName inputName;
-    HWND hwnd{}, originalOwner{}, input{}, add{}, list{}, remove{}, undo{}, mode{}, status{}, close{};
+    HWND hwnd{}, originalOwner{}, input{}, add{}, list{}, remove{}, undo{}, close{};
     HFONT font{};
     window_material::Mode material = window_material::Mode::Opaque;
     LayeredPresenter presenter;
     glass::DesktopWallpaper wallpaper;
+    glass::LiveBackdrop live;
+    bool pollingBackdrop = false;
     WallpaperEvents wallpaperEvents;
     bool framePending = false, caretOn = false, lightPending = false;
     float lightX = .24f, lightY = .12f;
     int dpi = 96, currentMode = 0, clipWidth = -1, clipHeight = -1;
     bool populating = false, motion = false, updatingTheme = false, clipped = false, ready = false;
-    float progressFrom = 0, progressTo = 0;
-    ULONGLONG progressStart = 0;
+    bool completedExpanded = false;
+    std::optional<long long> pendingCheck;
     std::filesystem::path dataDirectory;
     TaskStore store;
     std::vector<Task> tasks;
@@ -144,29 +148,10 @@ struct Widget {
         return nullptr;
     }
 
-    void refreshDate() {
-        SYSTEMTIME now{};
-        GetLocalTime(&now);
-        wchar_t date[80]{};
-        GetDateFormatEx(L"zh-CN", 0, &now, L"M'月'd'日'  dddd", date, 80, nullptr);
-        surface.date = date;
-        const UINT untilMidnight =
-            ((23 - now.wHour) * 3600 + (59 - now.wMinute) * 60 + 60 - now.wSecond) * 1000;
-        SetTimer(hwnd, DateTimer, untilMidnight + 100, nullptr);
-        invalidate();
-    }
-
     void invalidate() {
         surface.invalidate();
         InvalidateRect(hwnd, nullptr, FALSE);
-        if (status) InvalidateRect(status, nullptr, FALSE);
         requestFrame();
-    }
-
-    void setStatus(const std::wstring& text) {
-        surface.status = text;
-        if (status) SetWindowTextW(status, text.c_str());
-        invalidate();
     }
 
     void updateFont() {
@@ -174,7 +159,7 @@ struct Widget {
         font =
             CreateFontW(-px(16), 0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                         CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
-        for (HWND c : {input, add, list, remove, undo, mode, status, close})
+        for (HWND c : {input, add, list, remove, undo, close})
             SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
         rows.configure(surface.colors, dpi, font, motion);
         if (old) DeleteObject(old);
@@ -187,18 +172,28 @@ struct Widget {
             framePending = PostMessageW(hwnd, PresentGlass, 0, 0) != FALSE;
     }
 
-    void refreshBackdrop() {
+    void refreshBackdrop(bool geometryChanged = true) {
         if (!ready) return;
-        const bool desktop = currentMode == 1 && usesLayeredWindow() && !IsIconic(hwnd);
-        const bool watching = wallpaperEvents.watch(desktop ? hwnd : nullptr);
-        if (wallpaperEvents.takeIconChanges()) wallpaper.invalidateIcons();
+        const bool visible = usesLayeredWindow() && IsWindowVisible(hwnd) && !IsIconic(hwnd);
         RECT client{};
         GetClientRect(hwnd, &client);
         MapWindowPoints(hwnd, HWND_DESKTOP, reinterpret_cast<POINT*>(&client), 2);
-        const bool changed = wallpaper.update(hwnd, watching, client);
-        if (surface.setBackdrop(wallpaper.sampler(), {client.left, client.top}) || changed) {
-            invalidate();
+        bool changed = false;
+        if (geometryChanged || !visible) {
+            const bool watch = wallpaperEvents.watch(visible && currentMode == 1 ? hwnd : nullptr);
+            if (wallpaperEvents.takeIconChanges()) wallpaper.invalidateIcons();
+            changed = wallpaper.update(hwnd, watch, client);
         }
+        if (visible) {
+            if (!pollingBackdrop) pollingBackdrop = SetTimer(hwnd, BackdropTimer, 50, nullptr) != 0;
+            changed = live.update(hwnd, client, dpi) || changed;
+        } else {
+            if (pollingBackdrop) KillTimer(hwnd, BackdropTimer);
+            pollingBackdrop = false;
+            changed = live.clear() || changed;
+        }
+        if (surface.setBackdrop(live.sampler(wallpaper.sampler()), {client.left, client.top}) || changed)
+            invalidate();
     }
 
     void resetCaret() {
@@ -234,6 +229,31 @@ struct Widget {
         if (!lightPending) lightPending = SetTimer(hwnd, LightTimer, 32, nullptr) != 0;
     }
 
+    bool isMenuBackground(POINT screen) const {
+        POINT client = screen;
+        ScreenToClient(hwnd, &client);
+        RECT bounds{};
+        GetClientRect(hwnd, &bounds);
+        if (!PtInRect(&bounds, client)) return false;
+        HWND target = ChildWindowFromPointEx(hwnd, client, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED);
+        if (target != list) return target == hwnd;
+        client = screen;
+        ScreenToClient(list, &client);
+        GetClientRect(list, &bounds);
+        if (!PtInRect(&bounds, client)) return false; // The scrollbar handles its own right click.
+        LVHITTESTINFO hit{};
+        hit.pt = client;
+        return ListView_HitTest(list, &hit) < 0;
+    }
+
+    void contextMenu(POINT screen) {
+        if (screen.x != -1 || screen.y != -1) {
+            if (!isMenuBackground(screen)) return;
+        }
+        const int choice = glass::chooseMode(hwnd, currentMode, screen);
+        if (choice >= 0) setMode(choice);
+    }
+
     static LRESULT CALLBACK relayChild(HWND child, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id,
                                        DWORD_PTR data) {
         auto* w = reinterpret_cast<Widget*>(data);
@@ -242,6 +262,14 @@ struct Widget {
             return DefSubclassProc(child, msg, wp, lp);
         }
         if (msg == WM_MOUSEMOVE) w->trackLight(child, lp);
+        if (child == w->list && (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP)) {
+            POINT screen{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            ClientToScreen(child, &screen);
+            if (w->isMenuBackground(screen)) {
+                if (msg == WM_RBUTTONUP) w->contextMenu(screen);
+                return 0;
+            }
+        }
         if (w->ready && w->usesLayeredWindow()) {
             // The HWND still owns interaction and accessibility. Its visible pixels
             // are rendered once by the presenter in response to WM_PRINTCLIENT.
@@ -320,7 +348,6 @@ struct Widget {
                 lightX = .24f;
                 lightY = .12f;
                 surface.setLight(lightX, lightY);
-                finishProgress();
             }
             clipWidth = -1;
             if (ready) {
@@ -336,39 +363,35 @@ struct Widget {
     bool create() {
         dpi = effectiveDpi(hwnd);
         originalOwner = GetWindow(hwnd, GW_OWNER);
-        mode = button(Mode, L"窗口模式", glass::ButtonKind::Mode);
         close = button(Close, L"关闭", glass::ButtonKind::Close);
         undo = button(Undo, L"撤销删除", glass::ButtonKind::Undo);
         remove = button(Remove, L"删除选中任务", glass::ButtonKind::Remove);
-        status = child(L"STATIC", L"", SS_OWNERDRAW, Status);
         list = child(WC_LISTVIEWW, L"任务列表",
                      WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER, List);
         input = child(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, Input);
         add = button(Add, L"添加待办", glass::ButtonKind::Add);
-        if (!mode || !close || !undo || !remove || !status || !list || !input || !add) return false;
+        if (!close || !undo || !remove || !list || !input || !add) return false;
         if (!inputName.attach(input)) return false;
         preferences();
         SendMessageW(input, EM_SETLIMITTEXT, 500, 0);
         SendMessageW(input, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
         if (!glass::attachEntryHint(input, surface, L"添加一项待办…")) return false;
-        glass::setModeLabel(mode, 0);
         ListView_SetExtendedListViewStyle(list, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
         LVCOLUMNW column{};
         column.mask = LVCF_WIDTH;
         column.cx = px(320);
         ListView_InsertColumn(list, 0, &column);
         if (!rows.attach(list, tasks, surface)) return false;
-        for (HWND child : {mode, close, list, input, add, remove, undo, status})
+        for (HWND child : {close, list, input, add, remove, undo})
             if (!SetWindowSubclass(child, relayChild, 1, reinterpret_cast<DWORD_PTR>(this))) return false;
         updateFont();
         ShowWindow(undo, SW_HIDE);
         ShowWindow(remove, SW_HIDE);
-        if (!store.open(dataDirectory) || !reload(false)) {
+        if (!store.open(dataDirectory) || !store.readCompletedExpanded(completedExpanded) || !reload()) {
             showError(L"无法打开待办数据。\n" + store.error());
             return false;
         }
         ready = true;
-        refreshDate();
         layout();
         return true;
     }
@@ -387,18 +410,22 @@ struct Widget {
         const int width = r.right, height = r.bottom;
         if (width <= 0 || height <= 0) return;
         const bool compactLayout = height < px(390);
-        surface.compact = compactLayout;
         rows.setCompact(compactLayout);
         surface.dpi = dpi;
-        const int margin = px(16), left = px(23);
+        const int margin = px(compactLayout ? 10 : 14);
         auto move = [](HWND c, int x, int y, int w, int h) {
             MoveWindow(c, x, y, std::max(0, w), std::max(0, h), FALSE);
         };
-        const int toolY = px(compactLayout ? 12 : 16), toolH = px(34);
+        const int toolY = px(7), toolH = px(32);
         move(close, width - margin - toolH, toolY, toolH, toolH);
-        move(mode, width - margin - toolH - px(8 + 107), toolY, px(107), toolH);
-
-        const int cardY = px(compactLayout ? 98 : 152), footerH = px(compactLayout ? 46 : 52);
+        int actionX = width - margin - toolH - px(5);
+        if (selectedTask() >= 0) {
+            actionX -= toolH;
+            move(remove, actionX, toolY, toolH, toolH);
+            actionX -= px(5);
+        }
+        if (deleted) move(undo, actionX - px(58), toolY, px(58), toolH);
+        const int cardY = toolY + toolH + px(4), footerH = px(compactLayout ? 46 : 52);
         RECT composer{margin, height - margin - footerH, width - margin, height - margin};
         RECT card{margin, cardY, width - margin, composer.top - px(10)};
         auto& l = surface.layout;
@@ -417,23 +444,6 @@ struct Widget {
                       composer.right - px(20) - actionSize, centerY - editHeight / 2 + px(1) + editHeight};
         move(input, l.inputBox.left, l.inputBox.top, l.inputBox.right - l.inputBox.left, editHeight);
 
-        int actionX = width - margin;
-        const int actionsY = px(compactLayout ? 61 : 102);
-        if (ListView_GetSelectedCount(list) > 0) {
-            actionX -= px(34);
-            move(remove, actionX, actionsY, px(34), px(32));
-            actionX -= px(6);
-        }
-        if (deleted) {
-            actionX -= px(59);
-            move(undo, actionX, actionsY, px(59), px(32));
-            actionX -= px(6);
-        }
-        const int statusY = px(compactLayout ? 68 : 107);
-        surface.statusRect = {left, statusY, actionX - px(4), statusY + px(22)};
-        move(status, left, statusY, surface.statusRect.right - left, px(22));
-        const int trackY = px(compactLayout ? 108 : 136);
-        l.progress = compactLayout ? RECT{} : RECT{left, trackY, left + px(86), trackY + px(4)};
         if (!surface.colors.backdrop && !surface.colors.highContrast &&
             (width != clipWidth || height != clipHeight)) {
             clipWidth = width;
@@ -448,8 +458,10 @@ struct Widget {
         RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
     }
 
+    int selectedTask() const { return rows.taskIndex(ListView_GetNextItem(list, -1, LVNI_SELECTED)); }
+
     void updateActions() {
-        const bool selected = ListView_GetSelectedCount(list) > 0;
+        const bool selected = selectedTask() >= 0;
         EnableWindow(remove, selected);
         bool changed = ((GetWindowLongW(remove, GWL_STYLE) & WS_VISIBLE) != 0) != selected ||
                        ((GetWindowLongW(undo, GWL_STYLE) & WS_VISIBLE) != 0) != deleted.has_value();
@@ -458,65 +470,57 @@ struct Widget {
         if (changed && ready) layout();
     }
 
-    void finishProgress() {
-        KillTimer(hwnd, ProgressTimer);
-        surface.progress = progressTo;
-        InvalidateRect(hwnd, &surface.layout.progress, FALSE);
-        requestFrame();
-    }
-
-    void advanceProgress() {
-        float t = std::min(1.f, static_cast<float>(GetTickCount64() - progressStart) / 180.f);
-        float remaining = 1.f - t;
-        surface.progress = progressTo + (progressFrom - progressTo) * remaining * remaining * remaining;
-        if (t >= 1.f || IsIconic(hwnd) || !motion) finishProgress();
-        InvalidateRect(hwnd, &surface.layout.progress, FALSE);
-        requestFrame();
-    }
-
-    void counts(bool animate) {
-        const auto done = std::count_if(tasks.begin(), tasks.end(), [](const Task& t) { return t.done; });
-        const float value = tasks.empty() ? 0.f : float(done) / float(tasks.size());
-        if (value != progressTo || !animate) {
-            progressFrom = surface.progress;
-            progressTo = value;
-            progressStart = GetTickCount64();
-            if (!motion || !animate || surface.compact || IsIconic(hwnd) ||
-                !SetTimer(hwnd, ProgressTimer, 16, nullptr))
-                finishProgress();
-        }
-        setStatus(std::to_wstring(tasks.size() - done) + L" 项待办   ·   " + std::to_wstring(done) +
-                  L" 项已完成");
-    }
-
-    bool reload(bool animate = true) {
-        std::vector<Task> next;
-        if (!store.list(next)) return false;
+    void populateRows() {
+        const int previousTop = ListView_GetTopIndex(list);
         populating = true;
         SendMessageW(list, WM_SETREDRAW, FALSE, 0);
         ListView_DeleteAllItems(list);
-        tasks.swap(next);
-        for (int i = 0; i < static_cast<int>(tasks.size()); ++i) {
+        rows.project(completedExpanded);
+        for (int row = 0; row < rows.rowCount(); ++row) {
+            const int index = rows.taskIndex(row);
             LVITEMW item{};
             item.mask = LVIF_TEXT;
-            item.iItem = i;
-            item.pszText = tasks[i].title.data();
+            item.iItem = row;
+            item.pszText =
+                index >= 0 ? tasks[index].title.data()
+                           : const_cast<wchar_t*>(completedExpanded ? L"已完成，已展开" : L"已完成，已折叠");
             ListView_InsertItem(list, &item);
-            ListView_SetCheckState(list, i, tasks[i].done);
+            const UINT state = index < 0 ? 0 : INDEXTOSTATEIMAGEMASK(tasks[index].done ? 2 : 1);
+            ListView_SetItemState(list, row, state, LVIS_STATEIMAGEMASK);
         }
         SendMessageW(list, WM_SETREDRAW, TRUE, 0);
         fitTaskColumn();
+        RECT itemRect{};
+        if (previousTop > 0 && ListView_GetItemRect(list, 0, &itemRect, LVIR_BOUNDS))
+            ListView_Scroll(list, 0, previousTop * (itemRect.bottom - itemRect.top));
         populating = false;
         rows.refreshed();
         updateActions();
-        counts(animate);
+        requestFrame();
+    }
+
+    bool reload() {
+        if (!store.list(tasks)) return false;
+        pendingCheck.reset();
+        populateRows();
         return true;
     }
 
-    void selectRow(int index) {
-        if (index < 0 || index >= static_cast<int>(tasks.size())) return;
-        ListView_SetItemState(list, index, LVIS_FOCUSED | LVIS_SELECTED, LVIS_FOCUSED | LVIS_SELECTED);
-        ListView_EnsureVisible(list, index, FALSE);
+    void selectRow(int row) {
+        if (row < 0 || row >= rows.rowCount()) return;
+        ListView_SetItemState(list, row, LVIS_FOCUSED | LVIS_SELECTED, LVIS_FOCUSED | LVIS_SELECTED);
+        ListView_EnsureVisible(list, row, FALSE);
+    }
+
+    void toggleCompleted() {
+        if (rows.headingRow() < 0) return;
+        if (!store.saveCompletedExpanded(!completedExpanded)) {
+            showError(store.error());
+            return;
+        }
+        completedExpanded = !completedExpanded;
+        populateRows();
+        selectRow(rows.headingRow());
     }
 
     void addTask() {
@@ -540,13 +544,15 @@ struct Widget {
             showError(store.error());
             return;
         }
-        ListView_EnsureVisible(list, static_cast<int>(tasks.size()) - 1, FALSE);
+        const int row = rows.rowForTask(static_cast<int>(tasks.size()) - 1);
+        if (row >= 0) ListView_EnsureVisible(list, row, FALSE);
         SetFocus(input);
     }
 
     void eraseSelected() {
-        const int i = ListView_GetNextItem(list, -1, LVNI_SELECTED);
-        if (i < 0 || i >= static_cast<int>(tasks.size())) return;
+        const int row = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+        const int i = rows.taskIndex(row);
+        if (i < 0) return;
         if (!store.remove(tasks[i].id)) {
             showError(store.error());
             return;
@@ -556,7 +562,7 @@ struct Widget {
             showError(store.error());
             return;
         }
-        selectRow(std::min(i, static_cast<int>(tasks.size()) - 1));
+        selectRow(std::min(row, rows.rowCount() - 1));
         SetFocus(tasks.empty() ? input : list);
     }
 
@@ -573,23 +579,25 @@ struct Widget {
             return;
         }
         auto it = std::find_if(tasks.begin(), tasks.end(), [id](const Task& t) { return t.id == id; });
-        selectRow(static_cast<int>(it - tasks.begin()));
+        const int row = rows.rowForTask(static_cast<int>(it - tasks.begin()));
+        selectRow(row >= 0 ? row : rows.headingRow());
         SetFocus(list);
     }
 
     void onItemChange(const NMLISTVIEW& v) {
         if (populating || !(v.uChanged & LVIF_STATE)) return;
         if ((v.uNewState ^ v.uOldState) & LVIS_SELECTED) updateActions();
-        if (v.iItem < 0 || v.iItem >= static_cast<int>(tasks.size()) ||
-            !((v.uNewState ^ v.uOldState) & LVIS_STATEIMAGEMASK))
-            return;
-        Task& task = tasks[v.iItem];
-        bool checked = (v.uNewState & LVIS_STATEIMAGEMASK) == INDEXTOSTATEIMAGEMASK(2);
+        const int index = rows.taskIndex(v.iItem);
+        if (index < 0 || !((v.uNewState ^ v.uOldState) & LVIS_STATEIMAGEMASK)) return;
+        Task& task = tasks[index];
+        const bool checked = (v.uNewState & LVIS_STATEIMAGEMASK) == INDEXTOSTATEIMAGEMASK(2);
         if (checked == task.done) return;
         if (store.setDone(task.id, checked)) {
             task.done = checked;
-            rows.completionChanged(v.iItem, checked);
-            counts(true);
+            // The list is still dispatching the state change. Reorder after the
+            // native control finishes operating on this row.
+            if (!pendingCheck) PostMessageW(hwnd, RefreshRows, 0, 0);
+            pendingCheck = task.id;
         } else {
             populating = true;
             ListView_SetCheckState(list, v.iItem, task.done);
@@ -598,16 +606,29 @@ struct Widget {
         }
     }
 
+    void finishCheck() {
+        if (!pendingCheck) return;
+        const auto changed = std::find_if(tasks.begin(), tasks.end(),
+                                          [&](const Task& task) { return task.id == *pendingCheck; });
+        pendingCheck.reset();
+        const int selected = selectedTask();
+        const int oldRow = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+        populateRows();
+        const int target = rows.rowForTask(selected);
+        if (oldRow >= 0) selectRow(target >= 0 ? target : std::min(oldRow, rows.rowCount() - 1));
+        if (changed != tasks.end())
+            rows.completionChanged(rows.rowForTask(static_cast<int>(changed - tasks.begin())), changed->done);
+    }
+
     void setMode(int id, bool startup = false) {
         std::wstring error;
         if (ApplyWindowMode(hwnd, originalOwner, id, error)) {
             currentMode = id;
             refreshBackdrop();
-            counts(false);
         } else if (!startup) {
-            setStatus(error);
+            EDITBALLOONTIP tip{sizeof(tip), L"窗口模式", error.c_str(), TTI_WARNING};
+            SendMessageW(input, EM_SHOWBALLOONTIP, 0, reinterpret_cast<LPARAM>(&tip));
         }
-        glass::setModeLabel(mode, currentMode);
     }
 
     LRESULT hitTest(POINT point) const {
@@ -622,7 +643,7 @@ struct Widget {
         if (t) return HTTOP;
         if (b) return HTBOTTOM;
         HWND child = ChildWindowFromPointEx(hwnd, point, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED);
-        if (point.y < surface.layout.listCard.top && (child == hwnd || child == status)) return HTCAPTION;
+        if (point.y < surface.layout.listCard.top && child == hwnd) return HTCAPTION;
         return HTCLIENT;
     }
 
@@ -645,17 +666,14 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_NCCALCSIZE:
         return 0;
     case WM_SIZE:
-        if (wp != SIZE_MINIMIZED)
-            w->layout();
-        else
-            w->finishProgress();
+        if (wp != SIZE_MINIMIZED) w->layout();
         if (w->ready) {
             w->refreshBackdrop();
             w->resetCaret();
         }
         return 0;
     case WM_MOVE:
-        if (w->ready && w->currentMode == 1) w->refreshBackdrop();
+        if (w->ready) w->refreshBackdrop();
         break;
     case WM_DPICHANGED: {
         w->dpi = HIWORD(wp);
@@ -675,6 +693,19 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_NCHITTEST:
         if (w->ready) return w->hitTest({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
         break;
+    case WM_NCRBUTTONDOWN:
+        if (wp == HTCAPTION) return 0; // Keep the release out of the system caption-menu tracking loop.
+        break;
+    case WM_NCRBUTTONUP:
+        if (wp == HTCAPTION) {
+            w->contextMenu({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+            return 0;
+        }
+        break;
+    case WM_CONTEXTMENU:
+        if (w->ready && reinterpret_cast<HWND>(wp) != w->input)
+            w->contextMenu({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+        return 0;
     case WM_PAINT: {
         PAINTSTRUCT ps{};
         HDC dc = BeginPaint(hwnd, &ps);
@@ -703,12 +734,6 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DRAWITEM: {
         auto* d = reinterpret_cast<DRAWITEMSTRUCT*>(lp);
         if (!d || !w->ready) break;
-        if (d->CtlID == Status) {
-            RECT r{};
-            GetClientRect(hwnd, &r);
-            w->surface.blit(d->hDC, r.right, r.bottom, w->surface.statusRect, {0, 0});
-            return TRUE;
-        }
         if (glass::drawButton(*d, w->surface, w->motion)) return TRUE;
         break;
     }
@@ -742,19 +767,21 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case Close:
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
             return 0;
-        case Mode: {
-            int which = glass::chooseMode(w->mode, w->currentMode);
-            if (which >= 0) w->setMode(which);
-            return 0;
-        }
         }
         break;
     case WM_MOUSEMOVE:
         w->trackLight(hwnd, lp);
         break;
     case WM_SHOWWINDOW:
+        if (w->ready) PostMessageW(hwnd, RefreshBackdrop, 0, 0);
         if (wp) w->requestFrame();
         break;
+    case glass::TaskListView::ToggleCompleted:
+        w->toggleCompleted();
+        return 0;
+    case RefreshRows:
+        w->finishCheck();
+        return 0;
     case PresentGlass:
         w->present();
         return 0;
@@ -779,8 +806,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         break;
     case WM_TIMER:
-        if (wp == ProgressTimer) w->advanceProgress();
-        if (wp == DateTimer) w->refreshDate();
+        if (wp == BackdropTimer) w->refreshBackdrop(false);
         if (wp == CaretTimer) {
             if (!w->usesLayeredWindow() || GetFocus() != w->input || IsIconic(hwnd))
                 w->resetCaret();
@@ -798,9 +824,6 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
         }
         return 0;
-    case WM_TIMECHANGE:
-        if (w->ready) w->refreshDate();
-        break;
     case StartDesktop:
         w->setMode(1, true);
         if (GetForegroundWindow() == hwnd) SetFocus(w->input);
@@ -814,6 +837,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         w->ready = false;
         w->wallpaperEvents.watch(nullptr);
+        KillTimer(hwnd, BackdropTimer);
         w->inputName.clear();
         PostQuitMessage(0);
         return 0;
@@ -896,8 +920,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
                 w.addTask();
                 continue;
             }
-            if (m.hwnd == w.mode || m.hwnd == w.close || m.hwnd == w.undo || m.hwnd == w.remove ||
-                m.hwnd == w.add) {
+            if (m.hwnd == w.close || m.hwnd == w.undo || m.hwnd == w.remove || m.hwnd == w.add) {
                 SendMessageW(m.hwnd, BM_CLICK, 0, 0);
                 continue;
             }

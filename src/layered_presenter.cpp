@@ -183,7 +183,6 @@ bool LayeredPresenter::present(HWND root, WidgetSurface& surface, HWND input, HW
     for (HWND child = first ? GetWindow(first, GW_HWNDLAST) : nullptr; child;
          child = GetWindow(child, GW_HWNDPREV)) {
         if (!(GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE)) continue;
-        // Status and header were already rendered in the parent surface.
         if (child != input && child != list && !isOwnerDrawButton(child)) continue;
         if (!printControl(root, child, input, list, dc_, surface, caretOn)) return false;
         if (child == list && (GetWindowLongPtrW(list, GWL_STYLE) & (WS_VSCROLL | WS_HSCROLL))) {

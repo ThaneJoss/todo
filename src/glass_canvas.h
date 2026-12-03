@@ -17,7 +17,7 @@ struct Theme {
 Theme theme(bool dark, bool highContrast, bool backdrop);
 
 struct Layout {
-    RECT listCard, composer, inputBox, progress;
+    RECT listCard, composer, inputBox;
 };
 
 struct Light {
@@ -29,6 +29,10 @@ struct BackdropSampler {
     // Physical virtual-screen coordinates at pixel centers. Return false
     // wherever the provider cannot identify what is actually behind the widget.
     bool (*sample)(const void* context, float screenX, float screenY, COLORREF& result) = nullptr;
+    // Sample the visible environment just outside the outer shell along its
+    // outward normal. Offset is additional distance in screen pixels.
+    bool (*outside)(const void* context, float screenX, float screenY, float nx, float ny,
+                    float offset, COLORREF& result) = nullptr;
 };
 
 // The caller owns a top-down 32-bit DIB. Layout is in client pixels, and
@@ -36,7 +40,4 @@ struct BackdropSampler {
 void paint(BYTE* pixels, int width, int height, int dpi, const Theme& colors, const Layout& layout,
            bool inputFocused, void (*foreground)(Gdiplus::Graphics&, void*) = nullptr, void* context = nullptr,
            Light light = {}, BackdropSampler backdrop = {}, POINT clientScreenOrigin = {});
-// Pixels start at the clipped subrectangle. Stride still belongs to the DIB.
-void paintProgress(BYTE* pixels, int width, int height, int stride, RECT track, const Theme& colors,
-                   float progress);
 }

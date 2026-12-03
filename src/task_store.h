@@ -42,11 +42,13 @@ public:
         const int rc = sqlite3_open_v2(reinterpret_cast<const char*>(path.c_str()), &handle,
                                        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr);
         db_.reset(handle);
-        if (rc != SQLITE_OK ||
-            sqlite3_busy_timeout(db_.get(), 2500) != SQLITE_OK ||
-            sqlite3_exec(db_.get(), "CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, "
-                                    "title TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0)",
-                         nullptr, nullptr, nullptr) != SQLITE_OK) {
+        if (rc != SQLITE_OK || sqlite3_busy_timeout(db_.get(), 2500) != SQLITE_OK ||
+            sqlite3_exec(
+                db_.get(),
+                "CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "title TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0);"
+                "CREATE TABLE IF NOT EXISTS view_preferences (key TEXT PRIMARY KEY, value INTEGER NOT NULL)",
+                nullptr, nullptr, nullptr) != SQLITE_OK) {
             databaseError();
             db_.reset();
             return false;
@@ -71,6 +73,24 @@ public:
         if (result != SQLITE_DONE) return databaseError();
         output.swap(rows);
         return true;
+    }
+
+    bool readCompletedExpanded(bool& expanded) {
+        Statement query(nullptr, &sqlite3_finalize);
+        if (!prepare("SELECT value FROM view_preferences WHERE key='completed_expanded'", query)) return false;
+        const int result = sqlite3_step(query.get());
+        if (result != SQLITE_ROW && result != SQLITE_DONE) return databaseError();
+        expanded = result == SQLITE_ROW && sqlite3_column_int(query.get(), 0) != 0;
+        return true;
+    }
+
+    bool saveCompletedExpanded(bool expanded) {
+        Statement query(nullptr, &sqlite3_finalize);
+        if (!prepare("INSERT OR REPLACE INTO view_preferences(key,value) VALUES('completed_expanded',?)",
+                     query))
+            return false;
+        if (sqlite3_bind_int(query.get(), 1, expanded) != SQLITE_OK) return databaseError();
+        return write(query.get());
     }
 
     bool add(const std::wstring& title) {

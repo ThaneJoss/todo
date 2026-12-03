@@ -1,19 +1,14 @@
 #pragma once
 
 #include <windows.h>
-#include <string>
-#include <vector>
 #include "glass_canvas.h"
 
 class WidgetSurface {
 public:
     glass::Layout layout{};
-    RECT statusRect{};
     glass::Theme colors{};
-    float progress = 0;
     int dpi = 96;
-    bool compact = false, inputFocused = false;
-    std::wstring date, status;
+    bool inputFocused = false;
 
     WidgetSurface() = default;
     WidgetSurface(const WidgetSurface&) = delete;
@@ -38,11 +33,5 @@ private:
     glass::Light light_{};
     glass::BackdropSampler backdrop_{};
     POINT clientScreenOrigin_{};
-    RECT progressBounds_{};
-    std::vector<DWORD> progressBackground_;
-    float paintedProgress_ = -1;
     void release();
-    void cacheProgressBackground();
-    void updateProgress();
-    static void drawHeader(Gdiplus::Graphics&, void*);
 };

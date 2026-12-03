@@ -116,6 +116,7 @@ bool TaskListView::attach(HWND list, const std::vector<Task>& tasks, WidgetSurfa
     list_ = list;
     tasks_ = &tasks;
     surface_ = &surface;
+    project(false);
     tip_ = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, 0,
                            0, 0, 0, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (tip_) {
@@ -133,6 +134,7 @@ void TaskListView::configure(const Theme& theme, int dpi, HFONT font, bool anima
     if (!list_) return;
     theme_ = theme;
     for (auto& pixels : checkPixels_) pixels.clear();
+    for (auto& pixels : chevronPixels_) pixels.clear();
     emptyPixels_.clear();
     dpi = std::max(1, dpi);
     if (!font_ || font != sourceFont_ || dpi != dpi_) {
@@ -185,9 +187,37 @@ void TaskListView::adjustRowHeight() {
     }
 }
 
+void TaskListView::project(bool expanded) {
+    expanded_ = expanded;
+    visible_.clear();
+    heading_ = -1;
+    if (!tasks_) return;
+    const int count = static_cast<int>(tasks_->size());
+    for (int i = 0; i < count; ++i)
+        if (!(*tasks_)[i].done) visible_.push_back(i);
+    if (rowCount() == count) return;
+    heading_ = rowCount();
+    visible_.push_back(-1);
+    if (expanded_) {
+        for (int i = 0; i < count; ++i)
+            if ((*tasks_)[i].done) visible_.push_back(i);
+    }
+}
+
+int TaskListView::taskIndex(int row) const {
+    return row >= 0 && row < rowCount() ? visible_[row] : -1;
+}
+
+int TaskListView::rowForTask(int index) const {
+    if (index < 0) return -1;
+    const auto it = std::find(visible_.begin(), visible_.end(), index);
+    return it == visible_.end() ? -1 : static_cast<int>(it - visible_.begin());
+}
+
 void TaskListView::completionChanged(int row, bool done) {
-    if (!list_ || row < 0 || row >= static_cast<int>(tasks_->size())) return;
-    const auto id = (*tasks_)[row].id;
+    const int index = taskIndex(row);
+    if (!list_ || index < 0) return;
+    const auto id = (*tasks_)[index].id;
     const auto now = GetTickCount64();
     float from = done ? 0.f : 1.f;
     auto existing = std::find_if(transitions_.begin(), transitions_.end(),
@@ -243,13 +273,17 @@ void TaskListView::release() {
     list_ = nullptr;
 }
 int TaskListView::hitRow(POINT p, bool checkOnly) const {
-    if (p.x < 0 || (checkOnly && p.x >= px(44))) return -1;
-    LVHITTESTINFO ht{};
-    ht.pt = p;
-    const int row = ListView_HitTest(list_, &ht);
-    if (row < 0 || row >= static_cast<int>(tasks_->size())) return -1;
-    RECT r{};
-    if (!ListView_GetItemRect(list_, row, &r, LVIR_BOUNDS) || p.y < r.top || p.y >= r.bottom) return -1;
+    RECT client{}, band{};
+    GetClientRect(list_, &client);
+    if (!PtInRect(&client, p) || !rowCount()) return -1;
+    const int top = ListView_GetTopIndex(list_);
+    if (top < 0 || !ListView_GetItemRect(list_, top, &band, LVIR_BOUNDS) || band.bottom <= band.top ||
+        p.y < band.top)
+        return -1;
+    // Report view uses one row height. Include the blank area after the native
+    // label so the entire disclosure row responds to a click.
+    const int row = top + (p.y - band.top) / (band.bottom - band.top);
+    if (row >= rowCount() || (checkOnly && row != heading_ && p.x >= px(44))) return -1;
     return row;
 }
 void TaskListView::hideTip() {
@@ -266,13 +300,14 @@ void TaskListView::updateTip(POINT p) {
     const int row = p.x < px(46) ? -1 : hitRow(p, false);
     if (row == tipRow_) return;
     hideTip();
-    if (row < 0) return;
+    const int index = taskIndex(row);
+    if (index < 0) return;
     RECT r{}, client{};
     if (!ListView_GetItemRect(list_, row, &r, LVIR_BOUNDS)) return;
     GetClientRect(list_, &client);
     r.left = px(46);
     r.right = client.right - px(14);
-    const auto& title = (*tasks_)[row].title;
+    const auto& title = (*tasks_)[index].title;
     HDC dc = GetDC(list_);
     if (!dc) return;
     auto old = SelectObject(dc, font_ ? font_ : GetStockObject(DEFAULT_GUI_FONT));
@@ -295,8 +330,7 @@ void TaskListView::updateTip(POINT p) {
 }
 
 void TaskListView::drawRow(Graphics& g, const Font& font, int row, int width, int height) {
-    if (row < 0 || row >= static_cast<int>(tasks_->size())) return;
-    const Task& task = (*tasks_)[row];
+    if (row < 0 || row >= rowCount()) return;
     const RECT r{0, 0, width, height};
     const UINT state = ListView_GetItemState(list_, row, LVIS_SELECTED | LVIS_FOCUSED);
     const bool selected = (state & LVIS_SELECTED) != 0;
@@ -306,13 +340,7 @@ void TaskListView::drawRow(Graphics& g, const Font& font, int row, int width, in
     const COLORREF ink = selected && theme_.highContrast ? GetSysColor(COLOR_HIGHLIGHTTEXT) : theme_.ink;
     const COLORREF muted = selected && theme_.highContrast ? ink : theme_.muted;
     const COLORREF accent = selected && theme_.highContrast ? ink : theme_.accent;
-    float amount = task.done ? 1.f : 0.f;
-    auto current = std::find_if(transitions_.begin(), transitions_.end(),
-                                [&](const Transition& t) { return t.id == task.id; });
-    if (current != transitions_.end()) amount = current->value(GetTickCount64());
-
     const float scale = dpi_ / 96.f;
-    const float radius = 9 * scale;
     {
         if (selected) {
             SolidBrush fill(tone(selection, theme_.highContrast ? 255 : (theme_.dark ? 142 : 116)));
@@ -320,19 +348,62 @@ void TaskListView::drawRow(Graphics& g, const Font& font, int row, int width, in
                      RectF(static_cast<float>(px(3)), static_cast<float>(r.top + px(2)),
                            static_cast<float>(r.right - px(6)), static_cast<float>(r.bottom - r.top - px(4))),
                      9 * scale, &fill);
-        } else if (row + 1 < static_cast<int>(tasks_->size())) {
+        } else if (row + 1 < rowCount()) {
             Pen separator(tone(theme_.edge, theme_.highContrast ? 255 : 130), std::max(1.f, scale * .7f));
             g.DrawLine(&separator, static_cast<float>(px(46)), r.bottom - .5f,
                        static_cast<float>(r.right - px(12)), r.bottom - .5f);
         }
     }
-    const COLORREF base = selected ? selection : theme_.panel;
-    const bool pressed = pressed_ && pressedId_ == task.id && !theme_.highContrast;
+    const int index = taskIndex(row);
+    const wchar_t* title = L"已完成";
+    int length = -1;
+    COLORREF titleInk = ink;
+    if (index < 0) {
+        drawChevron(g, height, selected, accent);
+    } else {
+        const Task& task = (*tasks_)[index];
+        const float amount = drawCheck(g, task, height, selected, muted, accent);
+        // The filled check leaves short titles and Chinese strokes intact.
+        titleInk = blend(ink, muted, .16f * amount).ToCOLORREF();
+        title = task.title.data();
+        length = static_cast<int>(task.title.size());
+    }
+    const RectF text(static_cast<REAL>(px(46)), 0.f, static_cast<REAL>(std::max(0, width - px(60))),
+                     static_cast<REAL>(height));
+    const auto saved = g.Save();
+    g.SetClip(text, CombineModeIntersect);
+    StringFormat format(StringFormat::GenericTypographic());
+    configureText(format, false);
+    drawText(g, title, length, font, text, format, titleInk);
+    g.Restore(saved);
+    if (focus) {
+        Pen edge(tone(theme_.highContrast ? ink : theme_.accent, theme_.highContrast ? 255 : 220),
+                 scale * 1.3f);
+        if (theme_.highContrast) edge.SetDashStyle(DashStyleDot);
+        roundBox(g,
+                 RectF(static_cast<float>(px(5)), static_cast<float>(px(3)),
+                       static_cast<float>(width - 2 * px(5)), static_cast<float>(height - 2 * px(3))),
+                 8 * scale, nullptr, &edge);
+    }
+}
+
+float TaskListView::drawCheck(Graphics& g, const Task& task, int height, bool selected, COLORREF muted,
+                              COLORREF accent) {
+    float amount = task.done ? 1.f : 0.f;
+    auto current = std::find_if(transitions_.begin(), transitions_.end(),
+                                [&](const Transition& t) { return t.id == task.id; });
+    if (current != transitions_.end()) amount = current->value(GetTickCount64());
+
+    const float scale = dpi_ / 96.f;
+    const float radius = 9 * scale;
+    const COLORREF base =
+        selected ? (theme_.highContrast ? GetSysColor(COLOR_HIGHLIGHT) : theme_.selected) : theme_.panel;
+    const bool pressed = pressed_ && !pressedHeading_ && pressedId_ == task.id && !theme_.highContrast;
     const int extent = px(13) + 1;
     const int key = (selected ? 1 : 0) + (pressed ? 2 : 0) + (amount == 1.f ? 4 : 0);
     std::vector<DWORD> animated;
     auto& pixels = (amount == 0.f || amount == 1.f) ? checkPixels_[key] : animated;
-    drawIcon(g, px(24) - extent, (r.top + r.bottom) / 2 - extent, 2 * extent, 2 * extent, pixels,
+    drawIcon(g, px(24) - extent, height / 2 - extent, 2 * extent, 2 * extent, pixels,
              [&](Graphics& g) {
                  const float c = static_cast<float>(extent);
                  if (pressed) {
@@ -352,26 +423,22 @@ void TaskListView::drawRow(Graphics& g, const Font& font, int row, int width, in
                  }
              });
 
-    const RectF text(static_cast<REAL>(px(46)), 0.f, static_cast<REAL>(std::max(0, width - px(60))),
-                     static_cast<REAL>(height));
-    const auto saved = g.Save();
-    g.SetClip(text, CombineModeIntersect);
-    StringFormat format(StringFormat::GenericTypographic());
-    configureText(format, false);
-    // The filled check already identifies completed tasks. Keeping the numeral or
-    // CJK strokes intact matters especially for one-character task titles.
-    const COLORREF titleInk = blend(ink, muted, .16f * amount).ToCOLORREF();
-    drawText(g, task.title.data(), static_cast<INT>(task.title.size()), font, text, format, titleInk);
-    g.Restore(saved);
-    if (focus) {
-        Pen edge(tone(theme_.highContrast ? ink : theme_.accent, theme_.highContrast ? 255 : 220),
-                 scale * 1.3f);
-        if (theme_.highContrast) edge.SetDashStyle(DashStyleDot);
-        roundBox(g,
-                 RectF(static_cast<float>(px(5)), static_cast<float>(px(3)),
-                       static_cast<float>(width - 2 * px(5)), static_cast<float>(height - 2 * px(3))),
-                 8 * scale, nullptr, &edge);
-    }
+    return amount;
+}
+
+void TaskListView::drawChevron(Graphics& g, int height, bool selected, COLORREF ink) {
+    const int extent = px(10) + 1;
+    auto& pixels = chevronPixels_[(selected ? 1 : 0) + (expanded_ ? 2 : 0)];
+    drawIcon(g, px(24) - extent, height / 2 - extent, 2 * extent, 2 * extent, pixels, [&](Graphics& icon) {
+        icon.TranslateTransform(static_cast<float>(extent), static_cast<float>(extent));
+        icon.ScaleTransform(dpi_ / 96.f, dpi_ / 96.f);
+        if (expanded_) icon.RotateTransform(90.f);
+        Pen line(tone(ink), 2.25f);
+        line.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
+        line.SetLineJoin(LineJoinRound);
+        const PointF arrow[] = {{-2.4f, -5.f}, {2.6f, 0.f}, {-2.4f, 5.f}};
+        icon.DrawLines(&line, arrow, 3);
+    });
 }
 
 void TaskListView::drawEmpty(Graphics& g, const Font& font, int width, int height) {
@@ -491,8 +558,25 @@ void TaskListView::paint(HDC dc, const RECT& requested) {
 }
 
 bool TaskListView::onNotify(const NMHDR* notification, LRESULT& result) {
-    if (!list_ || !notification || notification->hwndFrom != list_ || notification->code != NM_CUSTOMDRAW)
-        return false;
+    if (!list_ || !notification || notification->hwndFrom != list_) return false;
+    if (heading_ >= 0 && notification->code == LVN_ITEMACTIVATE &&
+        reinterpret_cast<const NMITEMACTIVATE*>(notification)->iItem == heading_) {
+        // The parent rebuilds the item collection. Finish native activation first.
+        PostMessageW(GetParent(list_), ToggleCompleted, 0, 0);
+        result = 0;
+        return true;
+    }
+    if (heading_ >= 0 && notification->code == LVN_ITEMCHANGING) {
+        const auto& change = *reinterpret_cast<const NMLISTVIEW*>(notification);
+        // This native item is a disclosure, not an editable checkbox.
+        if (change.iItem == heading_ && (change.uChanged & LVIF_STATE) &&
+            ((change.uOldState ^ change.uNewState) & LVIS_STATEIMAGEMASK) &&
+            (change.uNewState & LVIS_STATEIMAGEMASK)) {
+            result = TRUE;
+            return true;
+        }
+    }
+    if (notification->code != NM_CUSTOMDRAW) return false;
     auto* cd = reinterpret_cast<const NMLVCUSTOMDRAW*>(notification);
     if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) {
         RECT r{};
@@ -526,26 +610,65 @@ LRESULT CALLBACK TaskListView::subclass(HWND wnd, UINT msg, WPARAM wp, LPARAM lp
         break;
     case WM_LBUTTONDOWN:
     case WM_LBUTTONDBLCLK: {
+        self.discardActionUp_ = false;
+        // The first release may move the task, remove the entire row, or
+        // reveal a heading at its old coordinates. Consume the second click
+        // before hit-testing the new layout. Use the input timestamp so slow
+        // SQLite writes do not change Windows' double-click semantics.
+        if (msg == WM_LBUTTONDBLCLK && self.lastClickWasAction_ &&
+            static_cast<DWORD>(GetMessageTime()) - self.lastActionReleaseTime_ <= GetDoubleClickTime()) {
+            self.lastClickWasAction_ = false;
+            self.discardActionUp_ = true;
+            return 0;
+        }
+        self.lastClickWasAction_ = false;
         const int row = self.hitRow({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}, true);
         if (row < 0) break;
         SetFocus(wnd);
         ListView_SetItemState(wnd, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
         self.pressed_ = true;
-        self.pressedId_ = (*self.tasks_)[row].id;
+        const int index = self.taskIndex(row);
+        self.pressedHeading_ = row == self.heading_;
+        if (index >= 0) self.pressedId_ = (*self.tasks_)[index].id;
         SetCapture(wnd);
         ListView_RedrawItems(wnd, row, row);
         self.hideTip();
         return 0;
     }
     case WM_LBUTTONUP:
+        if (self.discardActionUp_) {
+            self.discardActionUp_ = false;
+            return 0;
+        }
         if (self.pressed_) {
             const int row = self.hitRow({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}, true);
-            const bool commit = row >= 0 && (*self.tasks_)[row].id == self.pressedId_;
+            const int index = self.taskIndex(row);
+            const bool toggleHeading = self.pressedHeading_ && row >= 0 && row == self.heading_;
+            const bool toggleTask =
+                !self.pressedHeading_ && index >= 0 && (*self.tasks_)[index].id == self.pressedId_;
             self.pressed_ = false;
             if (GetCapture() == wnd) ReleaseCapture();
             InvalidateRect(wnd, nullptr, FALSE);
-            if (commit) ListView_SetCheckState(wnd, row, !ListView_GetCheckState(wnd, row));
+            if (toggleHeading || toggleTask) {
+                self.lastClickWasAction_ = true;
+                self.lastActionReleaseTime_ = static_cast<DWORD>(GetMessageTime());
+            }
+            if (toggleHeading) SendMessageW(GetParent(wnd), ToggleCompleted, 0, 0);
+            if (toggleTask) ListView_SetCheckState(wnd, row, !ListView_GetCheckState(wnd, row));
             return 0;
+        }
+        break;
+    case WM_KEYDOWN:
+    case WM_KEYUP:
+    case WM_CHAR:
+        if (self.heading_ >= 0 && ListView_GetNextItem(wnd, -1, LVNI_FOCUSED) == self.heading_) {
+            const bool toggle = wp == VK_SPACE || wp == VK_RETURN;
+            const bool arrow = msg != WM_CHAR && (wp == VK_LEFT || wp == VK_RIGHT);
+            if (toggle || arrow) {
+                if (msg == WM_KEYDOWN && !(lp & (1L << 30)) && (toggle || ((wp == VK_RIGHT) != self.expanded_)))
+                    SendMessageW(GetParent(wnd), ToggleCompleted, 0, 0);
+                return 0;
+            }
         }
         break;
     case WM_SETCURSOR: {
