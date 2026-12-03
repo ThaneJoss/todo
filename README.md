@@ -55,3 +55,5 @@ ctest --test-dir build -C Release --output-on-failure
 ## 发布
 
 推送到 `main` 后，GitHub Actions 自动运行共享 CI 和 Windows 测试，再将安装包、便携版和 SHA-256 校验文件发布到 GitHub Releases。上方下载链接始终指向最新发布。
+
+发布标签采用 `v1.MM.DD.times`。月、日按北京时间补齐两位，`times` 取 GitHub Latest Release 的累计编号加一，跨日延续。旧标签 `build-15` 在 12 月 3 日发布下一版时接为 `v1.12.03.16`。失败的构建和未发布的草稿不占号。

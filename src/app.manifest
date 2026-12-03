@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="DesktopTodo" version="@PROJECT_VERSION@.0" processorArchitecture="*" />
+  <assemblyIdentity type="win32" name="DesktopTodo" version="@PROJECT_VERSION@" processorArchitecture="*" />
   <description>桌面待办</description>
   <dependency>
     <dependentAssembly>
