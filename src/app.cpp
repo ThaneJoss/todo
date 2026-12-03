@@ -301,10 +301,10 @@ struct Widget {
         BOOL animate = FALSE;
         SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0);
         const bool nextMotion = animate && !high;
-        const bool dark = window_material::prefersDark();
         auto previous = material;
         material = window_material::apply(hwnd, high, forceOpaque);
-        const bool changed = material != previous || surface.colors.dark != dark ||
+        const auto palette = glass::theme(window_material::prefersDark(), high, usesLayeredWindow());
+        const bool changed = material != previous || surface.colors.dark != palette.dark ||
                              surface.colors.highContrast != high || motion != nextMotion;
         if (changed || !ready || refreshPalette) {
             motion = nextMotion;
@@ -312,7 +312,7 @@ struct Widget {
                 clipped = false;
                 SetWindowRgn(hwnd, nullptr, FALSE);
             }
-            surface.colors = glass::theme(dark, high, material != window_material::Mode::Opaque);
+            surface.colors = palette;
             if (!usesLayeredWindow()) presenter.release();
             if (!motion) {
                 KillTimer(hwnd, LightTimer);

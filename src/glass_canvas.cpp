@@ -24,7 +24,8 @@ Theme theme(bool dark, bool highContrast, bool backdrop) {
                 GetSysColor(COLOR_HIGHLIGHT),
                 GetSysColor(COLOR_WINDOWTEXT)};
     }
-    if (dark) {
+    // A single dark tint supports light lettering across the entire transparent pane.
+    if (backdrop || dark) {
         return {true,
                 false,
                 backdrop,
@@ -176,21 +177,21 @@ void shell(Graphics& g, float width, float height, const Theme& t) {
     const RectF box(1, 1, width - 2, height - 2);
     const COLORREF cool = t.dark ? RGB(14, 22, 29) : RGB(242, 249, 250);
     const COLORREF neutral = t.dark ? RGB(18, 23, 28) : RGB(232, 241, 243);
-    const Color shade[] = {color(cool, t.backdrop ? (t.dark ? 94 : 72) : 255),
-                           color(cool, t.backdrop ? (t.dark ? 87 : 64) : 255),
-                           color(neutral, t.backdrop ? (t.dark ? 49 : 27) : 255)};
-    const REAL stops[] = {0, 0.29f, 1};
+    const Color shade[] = {color(cool, t.backdrop ? 148 : 255),
+                           color(cool, t.backdrop ? 143 : 255),
+                           color(neutral, t.backdrop ? 92 : 255)};
+    const REAL stops[] = {0, 0.33f, 1};
     // On a layered HWND zero coverage outside the silhouette also defines
     // its hit-testable shape. Retain those zeros when the window is resized.
     g.Clear(t.backdrop ? Color(0, 0, 0, 0) : color(neutral));
     if (box.Width < 2 || box.Height < 2) return;
     GraphicsPath shape;
     roundedPath(shape, box, 21);
-    LinearGradientBrush mist(PointF(0, 0), PointF(width, height * 0.07f), shade[0], shade[2]);
-    mist.SetInterpolationColors(shade, stops, 3);
-    mist.SetWrapMode(WrapModeTileFlipXY);
+    LinearGradientBrush tint(PointF(0, 0), PointF(width, height * 0.07f), shade[0], shade[2]);
+    tint.SetInterpolationColors(shade, stops, 3);
+    tint.SetWrapMode(WrapModeTileFlipXY);
     g.SetCompositingMode(CompositingModeSourceOver);
-    g.FillPath(&mist, &shape);
+    g.FillPath(&tint, &shape);
 }
 
 void card(Graphics& g, const RectF& box, float radius, const Theme& t, bool composer, bool focused) {
@@ -234,41 +235,9 @@ void progressTrack(Graphics& g, RectF r, float value, const Theme& t) {
 }
 } // namespace
 
-void drawLegibleText(Graphics& g, const wchar_t* text, int length, const Font& font, const RectF& bounds,
-                     const StringFormat& format, COLORREF ink, const Theme& t, float dip) {
+void drawText(Graphics& g, const wchar_t* text, int length, const Font& font, const RectF& bounds,
+              const StringFormat& format, COLORREF ink) {
     if (!text || !*text || length == 0 || bounds.Width <= 0 || bounds.Height <= 0) return;
-    if (t.backdrop && !t.highContrast) {
-        // A small feathered backing follows the measured text, not the width
-        // of its row. This preserves the clear glass between and after labels.
-        const int tone = (54 * GetRValue(ink) + 183 * GetGValue(ink) + 19 * GetBValue(ink)) / 256;
-        const bool darkInkOnLight = !t.dark && tone < 135;
-        const COLORREF backing = tone < 135 ? RGB(253, 255, 255) : RGB(5, 14, 21);
-        RectF measured;
-        if (g.MeasureString(text, length, &font, bounds, &format, &measured) == Ok &&
-            measured.Intersect(bounds)) {
-            measured.Inflate(6.5f * dip, 2.5f * dip);
-            GraphicsPath path;
-            roundedPath(path, measured, measured.Height / 2.f);
-            PathGradientBrush film(&path);
-            const BYTE filmAlpha = darkInkOnLight ? 158 : (tone < 135 ? 103 : 119);
-            film.SetCenterColor(color(backing, filmAlpha));
-            Color outside = color(backing, 0);
-            INT count = 1;
-            film.SetSurroundColors(&outside, &count);
-            film.SetFocusScales(std::clamp(1.f - 19.f * dip / measured.Width, 0.f, .93f), .23f);
-            g.FillPath(&film, &path);
-        }
-        // Keep the foreground itself hinted by DrawString. The opposing
-        // subpixel keyline preserves individual strokes over twigs and glare.
-        SolidBrush halo(color(backing, darkInkOnLight ? 150 : 110));
-        const float spread = (darkInkOnLight ? 1.25f : .85f) * dip;
-        const PointF directions[] = {{-spread, 0}, {spread, 0}, {0, -spread}, {0, spread}};
-        for (const auto& offset : directions) {
-            RectF shadow = bounds;
-            shadow.Offset(offset.X, offset.Y);
-            g.DrawString(text, length, &font, shadow, &format, &halo);
-        }
-    }
     SolidBrush foreground(color(ink));
     g.DrawString(text, length, &font, bounds, &format, &foreground);
 }

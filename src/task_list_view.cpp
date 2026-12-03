@@ -361,8 +361,7 @@ void TaskListView::drawRow(Graphics& g, const Font& font, int row, int width, in
     // The filled check already identifies completed tasks. Keeping the numeral or
     // CJK strokes intact matters especially for one-character task titles.
     const COLORREF titleInk = blend(ink, muted, .16f * amount).ToCOLORREF();
-    drawLegibleText(g, task.title.data(), static_cast<INT>(task.title.size()), font, text, format,
-                    titleInk, theme_, scale);
+    drawText(g, task.title.data(), static_cast<INT>(task.title.size()), font, text, format, titleInk);
     g.Restore(saved);
     if (focus) {
         Pen edge(tone(theme_.highContrast ? ink : theme_.accent, theme_.highContrast ? 255 : 220),
@@ -413,7 +412,7 @@ void TaskListView::drawEmpty(Graphics& g, const Font& font, int width, int heigh
     configureText(format, true);
     const RectF bounds(0.f, withIcon ? cy + 23 * s : 0.f, w, withIcon ? 29 * s : h);
     const COLORREF labelInk = blend(theme_.ink, theme_.muted, .40f).ToCOLORREF();
-    drawLegibleText(g, L"暂无待办", -1, font, bounds, format, labelInk, theme_, s);
+    drawText(g, L"暂无待办", -1, font, bounds, format, labelInk);
 }
 
 void TaskListView::paint(HDC dc, const RECT& requested) {

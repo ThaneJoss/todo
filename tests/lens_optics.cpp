@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "glass_canvas.h"
+#include "glass_text.h"
 #include <objidl.h>
 #include <gdiplus.h>
 #include <cstdio>
@@ -41,6 +42,63 @@ const BYTE* pixel(const Frame& frame, POINT point) { return frame.data() + (poin
 // undisplaced blue stripe. Copying that same blue into the rim cannot pass.
 int displayedChannel(const BYTE* p, int channel, BYTE background) {
     return p[channel] + (255 - p[3]) * background / 255;
+}
+
+bool verifyTheme(bool systemDark) {
+    const auto transparent = glass::theme(systemDark, false, true);
+    const auto darkGlass = glass::theme(true, false, true);
+    const auto solid = glass::theme(systemDark, false, false);
+    const auto contrast = glass::theme(systemDark, true, true);
+    const auto brightness = [](COLORREF c) { return (GetRValue(c) + GetGValue(c) + GetBValue(c)) / 3; };
+    const bool ok = transparent.backdrop && transparent.dark && transparent.ink == darkGlass.ink &&
+                    transparent.panel == darkGlass.panel && brightness(transparent.ink) >= 235 &&
+                    brightness(transparent.panel) < 80 && !solid.backdrop && solid.dark == systemDark &&
+                    (brightness(solid.ink) > brightness(solid.panel)) == systemDark &&
+                    contrast.highContrast && !contrast.backdrop && contrast.ink == GetSysColor(COLOR_WINDOWTEXT) &&
+                    contrast.panel == GetSysColor(COLOR_WINDOW) && contrast.selected == GetSysColor(COLOR_HIGHLIGHT);
+    if (!ok) std::fprintf(stderr, "Unexpected palette for %s system theme\n", systemDark ? "dark" : "light");
+    return ok;
+}
+
+bool verifyGlyphs(bool systemDark) {
+    using namespace Gdiplus;
+    const auto theme = glass::theme(systemDark, false, true);
+    Stripes scene;
+    const Frame base = render(theme, &scene);
+    Frame expected = base, actual = base;
+    // A single native draw defines exactly which pixels belong to the hinted glyphs,
+    // including antialiasing and counters. The wide gap exposes a text-sized backing.
+    const wchar_t label[] = L"08        42";
+    Font font(FontFamily::GenericSansSerif(), 23.f, FontStyleBold, UnitPixel);
+    const StringFormat* format = StringFormat::GenericTypographic();
+    const RectF bounds(22.f, 92.f, 205.f, 48.f);
+    auto draw = [&](Frame& pixels, bool production) {
+        Bitmap image(width, height, width * 4, PixelFormat32bppPARGB, pixels.data());
+        Graphics graphics(&image);
+        graphics.SetPageUnit(UnitPixel);
+        graphics.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+        if (production) {
+            glass::drawText(graphics, label, -1, font, bounds, *format, theme.ink);
+        } else {
+            SolidBrush brush(Color(255, GetRValue(theme.ink), GetGValue(theme.ink), GetBValue(theme.ink)));
+            if (graphics.DrawString(label, -1, &font, bounds, format, &brush) != Ok) return false;
+        }
+        graphics.Flush(FlushIntentionSync);
+        return true;
+    };
+    if (!draw(expected, false) || !draw(actual, true)) return false;
+    unsigned inkPixels = 0, changedBackground = 0, wrongInk = 0;
+    for (size_t i = 0; i < base.size(); i += 4) {
+        const bool glyph = std::memcmp(base.data() + i, expected.data() + i, 4) != 0;
+        if (glyph) ++inkPixels;
+        if (std::memcmp(expected.data() + i, actual.data() + i, 4)) {
+            if (glyph) ++wrongInk;
+            else ++changedBackground;
+        }
+    }
+    std::printf("%s theme: %u glyph pixels, %u changed background pixels, %u mismatched glyph pixels\n",
+                systemDark ? "Dark" : "Light", inkPixels, changedBackground, wrongInk);
+    return inkPixels > 0 && changedBackground == 0 && wrongInk == 0;
 }
 
 bool verify() {
@@ -87,7 +145,12 @@ int main() {
     Gdiplus::GdiplusStartupInput input;
     ULONG_PTR token{};
     if (Gdiplus::GdiplusStartup(&token, &input, nullptr) != Gdiplus::Ok) return 1;
-    const bool passed = verify();
+    bool passed = verify();
+    for (bool systemDark : {false, true}) {
+        const bool palette = verifyTheme(systemDark);
+        const bool glyphs = verifyGlyphs(systemDark);
+        passed = passed && palette && glyphs;
+    }
     Gdiplus::GdiplusShutdown(token);
     return passed ? 0 : 1;
 }

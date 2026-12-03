@@ -1,7 +1,6 @@
 #define NOMINMAX
 #include "glass_controls.h"
 #include "glass_text.h"
-#include <vector>
 #include "widget_surface.h"
 
 #include <objidl.h>
@@ -208,7 +207,6 @@ struct EntryHint {
     Matte matte = Matte::None;
     RenderTile surfaceTile, black, white;
     std::unique_ptr<Font> font;
-    std::vector<BYTE> coverage;
 };
 
 void compositeNativeInk(EntryHint& state, int width, int height) {
@@ -216,44 +214,14 @@ void compositeNativeInk(EntryHint& state, int width, int height) {
     auto* black = state.black.pixels;
     auto* white = state.white.pixels;
     const size_t count = size_t(width) * height;
-    state.coverage.resize(count);
     for (size_t i = 0; i < count; ++i) {
         const DWORD b = black[i], w = white[i];
         // ClearType samples each channel independently. The strongest coverage
         // keeps the native selection, IME decorations and glyph interiors intact.
-        int pass = std::min({int(GetBValue(w)) - GetBValue(b), int(GetGValue(w)) - GetGValue(b),
-                             int(GetRValue(w)) - GetRValue(b)});
-        state.coverage[i] = static_cast<BYTE>(255 - std::clamp(pass, 0, 255));
-    }
-    const auto& colors = state.surface.colors;
-    if (colors.backdrop && !colors.highContrast) {
-        const int radius = std::clamp(MulDiv(1, state.surface.dpi, 96), 1, 3);
-        const int backing = colors.dark ? 7 : 255;
-        for (int y = 0; y < height; ++y) {
-            for (int x = 0; x < width; ++x) {
-                const size_t i = size_t(y) * width + x;
-                if (state.coverage[i] == 255) continue;
-                BYTE edge = state.coverage[i];
-                for (int d = 1; d <= radius; ++d) {
-                    if (x >= d) edge = std::max(edge, state.coverage[i - d]);
-                    if (x + d < width) edge = std::max(edge, state.coverage[i + d]);
-                    if (y >= d) edge = std::max(edge, state.coverage[i - d * width]);
-                    if (y + d < height) edge = std::max(edge, state.coverage[i + d * width]);
-                }
-                if (!edge) continue;
-                const int opacity = edge * 160 / 255;
-                const auto tint = [=](int component) {
-                    return (component * (255 - opacity) + backing * opacity + 127) / 255;
-                };
-                const DWORD bg = background[i];
-                const DWORD alpha = opacity + ((bg >> 24) * (255 - opacity) + 127) / 255;
-                background[i] = (alpha << 24) | RGB(tint(GetRValue(bg)), tint(GetGValue(bg)), tint(GetBValue(bg)));
-            }
-        }
-    }
-    for (size_t i = 0; i < count; ++i) {
-        const DWORD b = black[i];
-        const int pass = 255 - state.coverage[i];
+        const auto channelPass = [b, w](int shift) {
+            return int((w >> shift) & 0xff) - int((b >> shift) & 0xff);
+        };
+        const int pass = std::max(0, std::min({channelPass(0), channelPass(8), channelPass(16)}));
         if (pass == 255) continue;
         if (pass == 0) {
             background[i] = b | 0xff000000u;
@@ -298,10 +266,10 @@ void drawHint(HWND edit, EntryHint& hint, int w, int h) {
     format.SetFormatFlags(StringFormatFlagsNoWrap);
     format.SetLineAlignment(StringAlignmentCenter);
     format.SetTrimming(StringTrimmingEllipsisCharacter);
-    drawLegibleText(
+    drawText(
         g, hint.text.c_str(), -1, *hint.font,
         RectF(float(rect.left), float(rect.top), float(rect.right - rect.left), float(rect.bottom - rect.top)),
-        format, hint.surface.colors.muted, hint.surface.colors, hint.surface.dpi / 96.f);
+        format, hint.surface.colors.muted);
 }
 
 void drawEntryCaret(HWND edit, EntryHint& hint, int w, int h) {
@@ -508,8 +476,7 @@ void render(Graphics& g, int w, int h, float scale, const Theme& t, const Button
         format.SetAlignment(StringAlignmentCenter);
         format.SetLineAlignment(StringAlignmentCenter);
         g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
-        drawLegibleText(g, label, -1, *s.labelFont, RectF(left, down * .7f, right - left, height),
-                        format, ink, t);
+        drawText(g, label, -1, *s.labelFont, RectF(left, down * .7f, right - left, height), format, ink);
     }
 }
 } // namespace

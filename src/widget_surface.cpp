@@ -12,14 +12,14 @@ Gdiplus::Color color(COLORREF value) {
 }
 
 void label(Gdiplus::Graphics& g, const Gdiplus::FontFamily* family, const std::wstring& text, float size,
-           bool bold, COLORREF ink, Gdiplus::RectF bounds, const glass::Theme& theme) {
+           bool bold, COLORREF ink, Gdiplus::RectF bounds) {
     using namespace Gdiplus;
     Font font(family, size, bold ? FontStyleBold : FontStyleRegular, UnitPixel);
     StringFormat format(StringFormat::GenericTypographic());
     format.SetFormatFlags(StringFormatFlagsNoWrap);
     format.SetLineAlignment(StringAlignmentCenter);
     format.SetTrimming(StringTrimmingEllipsisCharacter);
-    glass::drawLegibleText(g, text.c_str(), -1, font, bounds, format, ink, theme);
+    glass::drawText(g, text.c_str(), -1, font, bounds, format, ink);
 }
 } // namespace
 
@@ -42,14 +42,12 @@ void WidgetSurface::drawHeader(Gdiplus::Graphics& g, void* context) {
     g.DrawLine(&pen, x, y + 5, x + 13, y + 5);
     g.DrawLine(&pen, x + 3, y - 1, x + 3, y + 3);
     g.DrawLine(&pen, x + 10, y - 1, x + 10, y + 3);
-    label(g, face, s.date, 13.5f, true, s.colors.muted, RectF(44.f, top - 1, s.width_ / scale - 217.f, 24.f),
-          s.colors);
+    label(g, face, s.date, 13.5f, true, s.colors.muted, RectF(44.f, top - 1, s.width_ / scale - 217.f, 24.f));
     label(g, face, L"待办清单", s.compact ? 26.f : 34.f, true, s.colors.ink,
-          RectF(21.f, s.compact ? 38.f : 58.f, s.width_ / scale - 45.f, s.compact ? 33.f : 48.f), s.colors);
+          RectF(21.f, s.compact ? 38.f : 58.f, s.width_ / scale - 45.f, s.compact ? 33.f : 48.f));
     const RECT& r = s.statusRect;
     label(g, face, s.status, 14.f, true, s.colors.muted,
-          RectF(r.left / scale, r.top / scale, (r.right - r.left) / scale, (r.bottom - r.top) / scale),
-          s.colors);
+          RectF(r.left / scale, r.top / scale, (r.right - r.left) / scale, (r.bottom - r.top) / scale));
 }
 
 void WidgetSurface::release() {
