@@ -21,15 +21,46 @@ jobs:
   build:
     name: Build, test and install (x64)
     runs-on: windows-2022
-    env:
-      APP_VERSION: 1.0.${{ github.run_number }}
     timeout-minutes: 20
     outputs:
       artifact-id: ${{ steps.artifact.outputs.artifact-id }}
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Read build counter from the latest published release
+        id: version
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $uri = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/releases/latest"
+          $latest = Invoke-RestMethod -Uri $uri -Headers @{ Authorization = "Bearer $env:GH_TOKEN" } -SkipHttpErrorCheck -StatusCodeVariable status
+          $counter = 0
+          $version = $null
+          if ($status -eq 200) {
+            $tag = $latest.tag_name
+            if ($tag -cmatch '^v1\.(?:0[1-9]|1[0-2])\.(?:0[1-9]|[12][0-9]|3[01])\.([0-9]+)$') {
+              $counter = [int]$Matches[1]
+              if ($latest.target_commitish -eq $env:GITHUB_SHA) {
+                $version = $tag.Substring(1)
+              }
+            } elseif ($tag -cmatch '^build-([0-9]+)$') {
+              $counter = [int]$Matches[1]
+            } else {
+              throw "Unexpected Latest release tag: $tag"
+            }
+          } elseif ($status -ne 404) {
+            throw "Reading Latest release returned HTTP $status"
+          }
+          if (-not $version) {
+            $today = [TimeZoneInfo]::ConvertTimeBySystemTimeZoneId([DateTimeOffset]::UtcNow, 'China Standard Time')
+            $version = '1.{0:MM.dd}.{1}' -f $today, ($counter + 1)
+          }
+          "APP_VERSION=$version" >> $env:GITHUB_ENV
+          "version=$version" >> $env:GITHUB_OUTPUT
 
       - name: Configure MSVC
         run: cmake -S . -B build -A x64 "-DDESKTOPTODO_VERSION=$env:APP_VERSION"
@@ -58,7 +89,7 @@ jobs:
           New-Item -Path dist -ItemType Directory -Force | Out-Null
           Copy-Item build/Release/DesktopTodo.exe dist/
           $version = (Get-Item dist/DesktopTodo.exe).VersionInfo
-          if ("$($version.FileMajorPart).$($version.FileMinorPart).$($version.FileBuildPart)" -ne $env:APP_VERSION) {
+          if ($version.FileVersionRaw -ne [version]$env:APP_VERSION -or $version.FileVersion -ne $env:APP_VERSION) {
             throw 'Executable version does not match the configured release version'
           }
           $compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
@@ -112,10 +143,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          APP_VERSION: ${{ needs.build.outputs.version }}
         run: |
           set -euo pipefail
           sha256sum --check --strict SHA256SUMS.txt
-          tag="build-$GITHUB_RUN_NUMBER"
+          tag="v$APP_VERSION"
           # A retry of an older push must not replace the current main download.
           main_head=$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)
           if [[ "$main_head" != "$GITHUB_SHA" ]]; then
@@ -123,10 +155,20 @@ jobs:
             exit 0
           fi
 
+          # GitHub ignores --target if a real Git tag already exists.
+          ref=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq ".[] | select(.ref == \"refs/tags/$tag\") | .ref")
+          if [[ -n "$ref" ]]; then
+            tagged_sha=$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)
+            if [[ "$tagged_sha" != "$GITHUB_SHA" ]]; then
+              echo "::error::$tag already points to $tagged_sha"
+              exit 1
+            fi
+          fi
           state=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null || echo missing)
           case "$state" in
             false) exit 0 ;;
-            missing) gh release create "$tag" --target "$GITHUB_SHA" --draft --title "桌面待办 · 构建 $GITHUB_RUN_NUMBER" --notes "由 main 提交 $GITHUB_SHA 自动构建。" ;;
+            missing) gh release create "$tag" --target "$GITHUB_SHA" --draft --title "桌面待办 · $tag" --notes "由 main 提交 $GITHUB_SHA 自动构建。" ;;
+            true) gh release edit "$tag" --target "$GITHUB_SHA" --notes "由 main 提交 $GITHUB_SHA 自动构建。" ;;
           esac
           gh release upload "$tag" DesktopTodo-Setup-x64.exe DesktopTodo.exe SHA256SUMS.txt --clobber
           received=$(mktemp -d)
