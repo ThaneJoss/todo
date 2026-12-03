@@ -40,6 +40,7 @@ jobs:
       - name: Run CTest
         env:
           DESKTOP_TODO_VISUAL_OUTPUT: ${{ runner.temp }}/desktop-todo-visual
+          DESKTOP_TODO_WALLPAPER_FIXTURE: '1'
         run: ctest --test-dir build -C Release --verbose --no-tests=error
 
       - name: Save screen captures when the visual test fails
