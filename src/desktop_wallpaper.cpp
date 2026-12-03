@@ -136,16 +136,71 @@ struct Apartment {
     }
 };
 
+bool listItemCount(HWND icons, DWORD_PTR& count) {
+    return SendMessageTimeoutW(icons, LVM_GETITEMCOUNT, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, &count) &&
+           count <= 512;
+}
+
+bool maskAccessible(IAccessible* object, VARIANT id, std::vector<RECT>& rects) {
+    VARIANT state{};
+    const bool hidden = object->get_accState(id, &state) == S_OK && state.vt == VT_I4 &&
+                        (state.lVal & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN));
+    VariantClear(&state);
+    if (hidden) return true;
+    long x{}, y{}, w{}, h{};
+    if (object->accLocation(&x, &y, &w, &h, id) != S_OK || w <= 0 || h <= 0) return false;
+    RECT rect{x, y, x + w, y + h};
+    InflateRect(&rect, 4, 4); // Include shadows outside the accessibility bounds.
+    rects.push_back(rect);
+    return true;
+}
+
+bool maskListChild(HWND icons, IAccessible* list, const VARIANT& entry, DWORD_PTR& items,
+                   std::vector<RECT>& rects) {
+    IAccessible* object = list;
+    ComPtr<IAccessible> child;
+    VARIANT id{};
+    id.vt = VT_I4;
+    if (entry.vt == VT_I4 && entry.lVal > CHILDID_SELF) {
+        id.lVal = entry.lVal;
+    } else if (entry.vt == VT_DISPATCH && entry.pdispVal &&
+               SUCCEEDED(entry.pdispVal->QueryInterface(IID_PPV_ARGS(&child)))) {
+        object = child.Get();
+        id.lVal = CHILDID_SELF;
+    } else {
+        return false;
+    }
+    VARIANT role{};
+    const long kind = object->get_accRole(id, &role) == S_OK && role.vt == VT_I4 ? role.lVal : 0;
+    VariantClear(&role);
+    if (kind == ROLE_SYSTEM_LISTITEM) {
+        ++items;
+        return maskAccessible(object, id, rects);
+    }
+
+    // Explorer can also enumerate a child HWND, e.g. its SysHeader32.
+    // WindowFromAccessibleObject may return the entire list for a windowless
+    // element. Only a distinct descendant HWND proves its drawing extent here.
+    HWND control{};
+    if (child && SUCCEEDED(WindowFromAccessibleObject(child.Get(), &control)) && IsChild(icons, control)) {
+        if (!IsWindowVisible(control)) return true;
+        RECT rect{};
+        if (!GetWindowRect(control, &rect)) return false;
+        if (!IsRectEmpty(&rect)) rects.push_back(rect);
+        return true;
+    }
+    if (kind == ROLE_SYSTEM_COLUMNHEADER || kind == ROLE_SYSTEM_ROWHEADER || kind == ROLE_SYSTEM_SCROLLBAR)
+        return maskAccessible(object, id, rects);
+    return false;
+}
+
 bool desktopIconRects(HWND icons, std::vector<RECT>& rects) {
     rects.clear();
     if (!IsWindowVisible(icons)) return true;
     // Some accessibility proxies report zero children even for a populated
     // ListView. This scalar message requires no cross-process buffer.
     DWORD_PTR expected{};
-    if (!SendMessageTimeoutW(icons, LVM_GETITEMCOUNT, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, &expected) ||
-        expected > 512)
-        return false;
-    if (!expected) return true;
+    if (!listItemCount(icons, expected)) return false;
     Apartment apartment;
     if (FAILED(apartment.init) && apartment.init != RPC_E_CHANGED_MODE) return false;
     ComPtr<IAccessible> list;
@@ -153,44 +208,20 @@ bool desktopIconRects(HWND icons, std::vector<RECT>& rects) {
                                           reinterpret_cast<void**>(list.GetAddressOf()))))
         return false;
     long count{};
-    if (FAILED(list->get_accChildCount(&count)) || count != static_cast<long>(expected)) return false;
+    // The list can expose additional controls alongside its native icon items.
+    if (list->get_accChildCount(&count) != S_OK || count < static_cast<long>(expected) || count > 576)
+        return false;
 
     std::vector<VARIANT> children(count);
     long found{};
-    bool known = SUCCEEDED(AccessibleChildren(list.Get(), 0, count, children.data(), &found)) && found == count;
-    for (long i = 0; i < found && known; ++i) {
-        IAccessible* object = list.Get();
-        ComPtr<IAccessible> child;
-        VARIANT id{};
-        id.vt = VT_I4;
-        if (children[i].vt == VT_I4) {
-            id.lVal = children[i].lVal;
-        } else if (children[i].vt == VT_DISPATCH && children[i].pdispVal &&
-                   SUCCEEDED(children[i].pdispVal->QueryInterface(IID_PPV_ARGS(&child)))) {
-            object = child.Get();
-            id.lVal = CHILDID_SELF;
-        } else {
-            known = false;
-            break;
-        }
-        long x{}, y{}, w{}, h{};
-        if (object->accLocation(&x, &y, &w, &h, id) == S_OK && w > 0 && h > 0) {
-            RECT rect{x, y, x + w, y + h};
-            InflateRect(&rect, 4, 4); // include the text shadow outside the item.
-            rects.push_back(rect);
-        } else {
-            VARIANT state{};
-            known = object->get_accState(id, &state) == S_OK && state.vt == VT_I4 &&
-                    (state.lVal & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN));
-            VariantClear(&state);
-        }
-    }
+    bool known =
+        !count || (AccessibleChildren(list.Get(), 0, count, children.data(), &found) == S_OK && found == count);
+    DWORD_PTR items{};
+    for (long i = 0; known && i < found; ++i)
+        known = maskListChild(icons, list.Get(), children[i], items, rects);
     for (auto& item : children) VariantClear(&item);
     DWORD_PTR finalCount{};
-    known =
-        known &&
-        SendMessageTimeoutW(icons, LVM_GETITEMCOUNT, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, &finalCount) &&
-        finalCount == expected;
+    known = known && items == expected && listItemCount(icons, finalCount) && finalCount == expected;
     if (!known) rects.clear();
     return known;
 }

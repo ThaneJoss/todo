@@ -36,6 +36,44 @@ struct Window {
     }
 };
 
+void reportDesktopChildren(IAccessible* list, long count) {
+    if (!list || count <= 0 || count > 32) return;
+    std::vector<VARIANT> entries(count);
+    long found{};
+    if (SUCCEEDED(AccessibleChildren(list, 0, count, entries.data(), &found))) {
+        for (long i = 0; i < found; ++i) {
+            auto& entry = entries[i];
+            IAccessible* object = list;
+            ComPtr<IAccessible> child;
+            VARIANT id{};
+            id.vt = VT_I4;
+            if (entry.vt == VT_DISPATCH && entry.pdispVal &&
+                SUCCEEDED(entry.pdispVal->QueryInterface(IID_PPV_ARGS(&child))))
+                object = child.Get();
+            else if (entry.vt == VT_I4)
+                id.lVal = entry.lVal;
+            else
+                continue;
+            VARIANT role{}, state{};
+            long x{}, y{}, w{}, h{};
+            HWND handle{};
+            wchar_t windowClass[48]{};
+            if (WindowFromAccessibleObject(object, &handle) == S_OK && handle)
+                GetClassNameW(handle, windowClass, 48);
+            object->get_accRole(id, &role);
+            object->get_accState(id, &state);
+            const HRESULT location = object->accLocation(&x, &y, &w, &h, id);
+            std::fprintf(stderr,
+                         "Desktop item %ld role=%ld state=%lx class=%ls rect=(%ld,%ld %ldx%ld) hr=%lx\n", i,
+                         role.vt == VT_I4 ? role.lVal : -1L, state.vt == VT_I4 ? state.lVal : 0L, windowClass,
+                         x, y, w, h, location);
+            VariantClear(&role);
+            VariantClear(&state);
+        }
+    }
+    for (auto& entry : entries) VariantClear(&entry);
+}
+
 // Render the actual file using GDI+ directly into the widget-sized reference
 // patch. The production sampler separately decodes and resizes it with WIC.
 bool renderReference(Gdiplus::Bitmap& patch, Gdiplus::Bitmap& file, DESKTOP_WALLPAPER_POSITION mode,
@@ -125,6 +163,7 @@ int verify() {
                      "Hosted picture rejected: native icons=%lld accessible=%ld host=%p owner=%p next=%p\n",
                      static_cast<long long>(SendMessageW(icons, LVM_GETITEMCOUNT, 0, 0)), children, host,
                      GetWindow(probe.handle, GW_OWNER), GetWindow(probe.handle, GW_HWNDNEXT));
+        reportDesktopChildren(accessible.Get(), children);
         return 1;
     }
     Gdiplus::Bitmap file(path.get()), reference(size, size, PixelFormat32bppARGB);
@@ -142,10 +181,10 @@ int verify() {
                 std::abs(int(expected.GetB()) - GetBValue(actual)) <= 18)
                 ++matched;
         }
-    if (checked < 8) return skip("too little verified wallpaper is visible at the sample points");
+    if (checked < 8 && !installed) return skip("too little verified wallpaper is visible at the sample points");
     std::printf("Real wallpaper: %d/%d desktop samples agree with the independent GDI+ reference\n", matched,
                 checked);
-    if (matched < checked * .9) return 1;
+    if (checked < 8 || matched < checked * .9) return 1;
 
     std::vector<DWORD> baseline(size * size), lens(size * size);
     const auto theme = glass::theme(false, false, true);
@@ -161,7 +200,7 @@ int verify() {
         for (int x = 1; x < 8; ++x)
             if (baseline[y * size + x] != lens[y * size + x]) ++changed;
     }
-    if (!clearRim) return skip("the outer edge is covered by desktop icons");
+    if (!clearRim && !installed) return skip("the outer edge is covered by desktop icons");
     std::printf("Real wallpaper: %u outer-edge pixels changed; center equal=%d\n", changed,
                 int(baseline[size * (size / 2) + size / 2] == lens[size * (size / 2) + size / 2]));
     return changed && baseline[size * (size / 2) + size / 2] == lens[size * (size / 2) + size / 2] ? 0 : 1;
