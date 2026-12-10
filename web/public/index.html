@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#f6f7f9">
+  <meta name="theme-color" content="#ffffff">
   <meta name="description" content="桌面待办是 Windows 10 和 11 的本地待办小组件。在桌面记录、勾选任务，下载 x64 安装版或便携版。">
   <title>桌面待办 · Web Apps</title>
   <link rel="icon" type="image/png" href="/media/app-icon.png">
@@ -12,81 +12,58 @@
 </head>
 <body>
   <a class="skip" href="#main">跳到正文</a>
-  <header class="topbar">
-    <div class="wrap topbar-inner">
-      <a class="brand" href="https://thanejoss.com/" aria-label="Web Apps 应用目录">
-        <svg aria-hidden="true" width="36" height="36" viewBox="0 0 44 44">
-          <rect width="44" height="44" rx="10" fill="#2563eb"/>
-          <path fill="white" d="M12 12.5h11.5l-5 8H12zm8.5 11H32v8H20.5l5-8z"/>
-          <path fill="none" stroke="white" stroke-width="2.6" stroke-linejoin="round" d="M23 12.5h9l-11 19h-9z"/>
-        </svg>
-        Web Apps
-      </a>
-      <nav aria-label="主导航">
-        <a href="/" aria-current="page">桌面待办</a>
-        <a href="#guide">使用指南</a>
-        <a class="repo" href="https://github.com/ThaneJoss/todo">GitHub</a>
-      </nav>
-    </div>
+  <header class="masthead wrap">
+    <a class="brand" href="https://thanejoss.com/" aria-label="Web Apps 应用目录">
+      <svg aria-hidden="true" width="30" height="30" viewBox="0 0 44 44">
+        <rect width="44" height="44" rx="10" fill="#2563eb"/>
+        <path fill="white" d="M12 12.5h11.5l-5 8H12zm8.5 11H32v8H20.5l5-8z"/>
+        <path fill="none" stroke="white" stroke-width="2.6" stroke-linejoin="round" d="M23 12.5h9l-11 19h-9z"/>
+      </svg>
+      Web Apps
+    </a>
+    <a href="https://github.com/ThaneJoss/todo" aria-label="在 GitHub 查看桌面待办源码">GitHub</a>
   </header>
-  <main id="main" class="wrap" tabindex="-1">
-    <section class="hero" aria-labelledby="title">
-      <div class="intro">
-        <p class="platform">
-          <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" fill="currentColor"><path d="M0 0h7.3v7.3H0zm8.7 0H16v7.3H8.7zM0 8.7h7.3V16H0zm8.7 0H16V16H8.7z"/></svg>
-          Windows 10 / 11 · x64
-        </p>
-        <h1 id="title">桌面<span>待办</span></h1>
-        <p class="lead">把待办清单放在桌面上。随手记下要做的事，完成一项就勾掉一项。任务保存在这台电脑上。</p>
-        <div class="actions">
-          <a class="button primary" href="https://github.com/ThaneJoss/todo/releases/latest/download/DesktopTodo-Setup-x64.exe">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
-            下载安装版
-          </a>
-          <a class="button secondary" href="https://github.com/ThaneJoss/todo/releases/latest/download/DesktopTodo.exe">下载便携版</a>
-        </div>
-        <a class="release-link" href="https://github.com/ThaneJoss/todo/releases">版本记录与 SHA-256 校验值</a>
+  <main id="main" tabindex="-1">
+    <div class="intro wrap">
+      <h1>桌面待办</h1>
+      <p><span>在桌面记录和勾选待办，</span><span>清单保存在本机。</span></p>
+      <div class="downloads">
+        <a class="installer" href="https://github.com/ThaneJoss/todo/releases/latest/download/DesktopTodo-Setup-x64.exe" aria-label="下载 Windows 版（Windows 10 / 11 x64 安装包）">
+          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
+            <path d="M0 0h7.3v7.3H0zm8.7 0H16v7.3H8.7zM0 8.7h7.3V16H0zm8.7 0H16V16H8.7z"/>
+          </svg>
+          下载 Windows 版
+        </a>
+        <a class="portable" href="https://github.com/ThaneJoss/todo/releases/latest/download/DesktopTodo.exe" aria-label="下载便携版">便携版</a>
       </div>
-      <figure class="preview">
-        <div class="recording">
-          <video id="demo" controls playsinline preload="none" poster="/media/preview.webp" aria-label="桌面操作实录，展示折叠、展开已完成任务，以及移动背景时的玻璃边缘">
-            <source src="/media/preview.mp4" type="video/mp4">
-            <a href="/media/preview.mp4">下载操作演示</a>
-          </video>
-        </div>
-        <figcaption>
-          <span class="preview-title">桌面实录</span>
-          <button id="demo-toggle" type="button" aria-controls="demo" hidden>
-            <span class="play-symbol" aria-hidden="true"></span><span id="demo-label">播放演示</span>
-          </button>
-          <a id="demo-file" href="/media/preview.mp4" hidden>打开演示视频</a>
-        </figcaption>
-      </figure>
-    </section>
-    <section class="guide" id="guide" aria-labelledby="guide-title">
-      <h2 id="guide-title">使用指南</h2>
-      <div class="cards">
-        <article>
-          <svg class="card-icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="17" height="17" rx="4"/><path d="M8 12h8m-4-4v8"/></svg>
-          <h3>记下一件事</h3>
-          <p>在小组件底部输入待办，按 <kbd>Enter</kbd> 添加。点任务左侧的圆圈，就能标记完成。</p>
-        </article>
-        <article>
-          <svg class="card-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m3 7 1.6 1.6L7.5 5.5M11 7h10M3 15l1.6 1.6 2.9-3.1M11 15h10"/></svg>
-          <h3>收起已完成项</h3>
-          <p>做完的任务会移到列表底部。点「已完成」展开，再点勾选圆即可把任务移回待办。</p>
-        </article>
-        <article>
-          <svg class="card-icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="13" rx="2.5"/><path d="M8.5 21h7m-3.5-4v4"/></svg>
-          <h3>选择窗口位置</h3>
-          <p>右键点击小组件空白处，可嵌入桌面、置顶或切回普通窗口。拖动顶部空白处即可移动。</p>
-        </article>
-      </div>
-    </section>
+    </div>
+
+    <div class="recording">
+      <video id="demo" width="684" height="620" controls playsinline preload="none"
+             poster="/media/preview.webp" aria-label="桌面实录：展开和收起已完成任务，移动小组件查看玻璃边缘">
+        <source src="/media/preview.mp4" type="video/mp4">
+        <a href="/media/preview.mp4">打开演示视频</a>
+      </video>
+      <button class="watch" id="demo-toggle" type="button" aria-controls="demo" aria-label="播放桌面操作演示" title="播放演示" hidden>
+        <svg aria-hidden="true" width="20" height="20" viewBox="0 0 16 16" fill="currentColor"><path d="M4 2.5v11l9-5.5z"/></svg>
+      </button>
+      <a class="watch" id="demo-file" href="/media/preview.mp4" hidden>打开演示视频</a>
+    </div>
   </main>
-  <footer class="wrap footer">
-    <span>森林摄影 · <a href="https://npgallery.nps.gov/AssetDetail/42a056f8-1dd8-b71b-0bd9-1ec7eb496266" lang="en">NPS / C. Bubar</a></span>
-    <a href="/api/v1" lang="en">API v1</a>
+  <footer class="page-end wrap">
+    <details id="guide">
+      <summary>使用指南</summary>
+      <div class="instructions">
+        <p>安装版和便携版均适用于 Windows 10 / 11 x64。便携版下载后即可打开。</p>
+        <p>在底部输入待办，按 Enter 添加。点任务左侧的圆圈即可完成。</p>
+        <p>点列表底部的「已完成」展开记录，再点勾选圆可恢复待办。</p>
+        <p>右键点击小组件的空白处，可选择嵌入桌面、置顶或普通窗口。</p>
+      </div>
+    </details>
+    <nav aria-label="项目资源">
+      <a href="https://github.com/ThaneJoss/todo/releases">版本记录</a>
+      <a href="/api/v1">API v1</a>
+    </nav>
   </footer>
 </body>
 </html>
